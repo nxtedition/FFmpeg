@@ -1710,6 +1710,12 @@ av_cold int ff_sws_init_single_context(SwsContext *sws, SwsFilter *srcFilter,
         ff_get_unscaled_swscale(c);
 
         if (c->convert_unscaled) {
+            if (isFloat16(srcFormat) && isFloat(dstFormat) && !isFloat16(dstFormat)) {
+                c->h2f_tables = av_malloc(sizeof(*c->h2f_tables));
+                if (!c->h2f_tables)
+                    return AVERROR(ENOMEM);
+                ff_init_half2float_tables(c->h2f_tables);
+            }
             if (flags & SWS_PRINT_INFO)
                 av_log(c, AV_LOG_INFO,
                        "using unscaled %s -> %s special converter\n",

@@ -1,0 +1,16 @@
+gbrpf16le -> gbrpf32le: e83ae078 e83ae078 e83ae078 e83ae078 e83ae078 e83ae078
+gbrpf16le -> gbrpf32be: e83ae078 e83ae078 e83ae078 e83ae078 e83ae078 e83ae078
+gbrpf16le -> gbrapf32le: 8634aab8 8634aab8 8634aab8 8634aab8 8634aab8 8634aab8
+gbrpf16le -> gbrapf32be: 8634aab8 8634aab8 8634aab8 8634aab8 8634aab8 8634aab8
+gbrpf16be -> gbrpf32le: e83ae078 e83ae078 e83ae078 e83ae078 e83ae078 e83ae078
+gbrpf16be -> gbrpf32be: e83ae078 e83ae078 e83ae078 e83ae078 e83ae078 e83ae078
+gbrpf16be -> gbrapf32le: 8634aab8 8634aab8 8634aab8 8634aab8 8634aab8 8634aab8
+gbrpf16be -> gbrapf32be: 8634aab8 8634aab8 8634aab8 8634aab8 8634aab8 8634aab8
+gbrapf16le -> gbrpf32le: e83ae078 e83ae078 e83ae078 e83ae078 e83ae078 e83ae078
+gbrapf16le -> gbrpf32be: e83ae078 e83ae078 e83ae078 e83ae078 e83ae078 e83ae078
+gbrapf16le -> gbrapf32le: 227d26f7 227d26f7 227d26f7 227d26f7 227d26f7 227d26f7
+gbrapf16le -> gbrapf32be: 227d26f7 227d26f7 227d26f7 227d26f7 227d26f7 227d26f7
+gbrapf16be -> gbrpf32le: e83ae078 e83ae078 e83ae078 e83ae078 e83ae078 e83ae078
+gbrapf16be -> gbrpf32be: e83ae078 e83ae078 e83ae078 e83ae078 e83ae078 e83ae078
+gbrapf16be -> gbrapf32le: 227d26f7 227d26f7 227d26f7 227d26f7 227d26f7 227d26f7
+gbrapf16be -> gbrapf32be: 227d26f7 227d26f7 227d26f7 227d26f7 227d26f7 227d26f7
