@@ -266,6 +266,9 @@ static void *attribute_align_arg pool_thread(void *arg)
 
 static int pool_execute(AVSliceThread *ctx, int nb_jobs)
 {
+    if (nb_jobs == 1)
+        return ctx->worker_func(ctx->priv, 0, 0, 1, 1);
+
     ctx->nb_jobs  = nb_jobs;
     ctx->nb_lanes = FFMIN(nb_jobs, ctx->nb_threads);
     atomic_store_explicit(&ctx->current_job, 0, memory_order_relaxed);

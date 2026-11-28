@@ -300,6 +300,8 @@ int main(void)
         return 1;
     for (int i = 1; i <= MAX_JOBS; i++)
         CHECK(!run(&t, i));
+    t.fail_job = 0;
+    CHECK(run(&t, 1) == AVERROR(EIO));
     t.fail_job = 5;
     CHECK(run(&t, MAX_JOBS) == AVERROR(EIO));
     t.fail_job = -1;
