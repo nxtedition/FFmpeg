@@ -92,8 +92,8 @@ void tq_choke(ThreadQueue *tq, int choked);
  */
 int tq_receive(ThreadQueue *tq, int *stream_idx, void *data, int flags, int wanted);
 
-/** Whether the single reader is blocked waiting for this stream. */
-int tq_receiver_waiting(ThreadQueue *tq, unsigned stream_idx);
+/** Return 1 if the reader waits for this stream, -1 if it has queued data, or 0 otherwise. */
+int tq_stream_demand(ThreadQueue *tq, unsigned stream_idx);
 
 /**
  * Mark the given stream finished from the receiving side.

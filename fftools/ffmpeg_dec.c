@@ -44,8 +44,8 @@ typedef struct DecoderPriv {
     Decoder             dec;
 
     AVCodecContext     *dec_ctx;
-    unsigned            demand_samples, waiting_samples;
-    int64_t             last_adjustment, decode_time;
+    unsigned            demand_samples, waiting_samples, buffered_samples;
+    int64_t             last_adjustment, decode_time, buffered_since;
 
     AVFrame            *frame;
     AVFrame            *frame_tmp_ref;
@@ -814,18 +814,20 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
 #ifdef __linux__
     static int64_t sampled, hold_until;
 #endif
-    int pressured = 0;
+    int pressured = 0, demand = -1;
     AVCodecContext *dec = dp->dec_ctx;
     int64_t now = av_gettime_relative();
 
-    dp->demand_samples++;
     while (outputs) {
-        if (sch_dec_receiver_waiting(dp->sch, dp->sch_idx, stdc_trailing_zeros(outputs))) {
-            dp->waiting_samples++;
+        int out_demand = sch_dec_output_demand(dp->sch, dp->sch_idx, stdc_trailing_zeros(outputs));
+        demand = FFMAX(demand, out_demand);
+        if (demand > 0)
             break;
-        }
         outputs &= outputs - 1;
     }
+    dp->demand_samples++;
+    dp->waiting_samples  += demand > 0;
+    dp->buffered_samples += demand < 0;
     if (!dp->last_adjustment)
         dp->last_adjustment = now;
     if (now - dp->last_adjustment < 250000)
@@ -841,6 +843,18 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
     }
     pressured = now < hold_until;
 #endif
+    if (dp->demand_samples >= 4 && !pressured && dec->frame_thread_target > 1 &&
+        dp->buffered_samples * 4 >= dp->demand_samples * 3 &&
+        dp->waiting_samples * 8 <= dp->demand_samples) {
+        if (!dp->buffered_since)
+            dp->buffered_since = dp->last_adjustment;
+        if (now - dp->buffered_since >= 1000000) {
+            dec->frame_thread_target--;
+            dp->buffered_since = now;
+        }
+    } else if (pressured || dp->demand_samples >= 4) {
+        dp->buffered_since = 0;
+    }
     if (pressured) {
         dec->frame_thread_target = 1;
     } else if (dp->demand_samples >= 4 && dp->waiting_samples * 2 >= dp->demand_samples &&
@@ -852,7 +866,7 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
     ff_mutex_unlock(&lock);
     if (!pressured && dp->demand_samples < 4)
         return;
-    dp->demand_samples = dp->waiting_samples = 0;
+    dp->demand_samples = dp->waiting_samples = dp->buffered_samples = 0;
     dp->decode_time = 0;
     dp->last_adjustment = now;
 }

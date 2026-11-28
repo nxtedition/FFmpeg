@@ -2416,20 +2416,26 @@ finish:
     return AVERROR_EOF;
 }
 
-int sch_dec_receiver_waiting(Scheduler *sch, unsigned dec_idx, unsigned out_idx)
+int sch_dec_output_demand(Scheduler *sch, unsigned dec_idx, unsigned out_idx)
 {
     SchDecOutput *out = &sch->dec[dec_idx].outputs[out_idx];
+    unsigned live = 0, buffered = 0;
 
     for (unsigned i = 0; i < out->nb_dst; i++) {
         SchedulerNode dst = out->dst[i];
+        int demand;
+
         if (out->dst_finished[i])
             continue;
-        if (dst.type == SCH_NODE_TYPE_FILTER_IN ?
-            tq_receiver_waiting(sch->filters[dst.idx].queue, dst.idx_stream) :
-            tq_receiver_waiting(sch->enc[dst.idx].queue, 0))
+        demand = dst.type == SCH_NODE_TYPE_FILTER_IN ?
+                 tq_stream_demand(sch->filters[dst.idx].queue, dst.idx_stream) :
+                 tq_stream_demand(sch->enc[dst.idx].queue, 0);
+        if (demand > 0)
             return 1;
+        live++;
+        buffered += demand < 0;
     }
-    return 0;
+    return live && buffered == live ? -1 : 0;
 }
 
 int sch_dec_send(Scheduler *sch, unsigned dec_idx,

@@ -232,14 +232,19 @@ static int receive_locked(ThreadQueue *tq, int *stream_idx,
     return nb_finished == tq->nb_streams ? AVERROR_EOF : AVERROR(EAGAIN);
 }
 
-int tq_receiver_waiting(ThreadQueue *tq, unsigned stream_idx)
+int tq_stream_demand(ThreadQueue *tq, unsigned stream_idx)
 {
-    int waiting;
+    int demand;
+
     pthread_mutex_lock(&tq->lock);
-    waiting = !tq->choked && tq->wanted == stream_idx + 1 &&
-              !av_container_fifo_can_read(tq->fifo);
+    if (tq->stream_count[stream_idx])
+        demand = -1;
+    else
+        demand = !tq->choked && tq->wanted == stream_idx + 1 &&
+                 !av_container_fifo_can_read(tq->fifo);
     pthread_mutex_unlock(&tq->lock);
-    return waiting;
+
+    return demand;
 }
 
 int tq_receive(ThreadQueue *tq, int *stream_idx, void *data, int flags, int wanted)
