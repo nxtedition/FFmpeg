@@ -406,7 +406,7 @@ static int hwaccel_format_matches(const DecoderPriv *dp, enum AVPixelFormat fmt)
 }
 
 static int video_frame_process(DecoderPriv *dp, AVFrame *frame,
-                               unsigned *outputs_mask)
+                               uintptr_t *outputs_mask)
 {
     // Frames queued before decoder reinitialization can still be hardware frames.
     if (frame->hw_frames_ctx && hwaccel_format_matches(dp, frame->format)) {
@@ -807,7 +807,7 @@ static int low_memory(void)
 }
 #endif
 
-static void adapt_frame_threads(DecoderPriv *dp, unsigned outputs)
+static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
 {
     static AVMutex lock = AV_MUTEX_INITIALIZER;
     static int64_t last_growth;
@@ -910,7 +910,7 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
 
     while (1) {
         FrameData *fd;
-        unsigned outputs_mask = 1;
+        uintptr_t outputs_mask = 1;
         unsigned flags = 0;
         if (!dp->dec.frames_decoded)
             flags |= AV_CODEC_RECEIVE_FRAME_FLAG_SYNCHRONOUS;
@@ -978,13 +978,12 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
         if (dec->frame_thread_target && pkt && outputs_mask)
             adapt_frame_threads(dp, outputs_mask);
 
-        for (int i = 0; i < stdc_count_ones(outputs_mask); i++) {
+        while (outputs_mask) {
             AVFrame *to_send = frame;
             int pos;
 
-            av_assert0(outputs_mask);
             pos = stdc_trailing_zeros(outputs_mask);
-            outputs_mask &= ~(1U << pos);
+            outputs_mask &= outputs_mask - 1;
 
             // this is not the last output and sch_dec_send() consumes the frame
             // given to it, so make a temporary reference
