@@ -140,6 +140,8 @@ typedef struct FrameThreadContext {
      */
     AVPacket *next_pkt;
 
+    int worker_limit;              ///< Upper bound after a failed optional startup.
+    int nb_active;                 ///< Workers in the packet submission ring.
     int next_decoding;             ///< The next context to submit a packet to.
     int next_finished;             ///< The next context to return output from.
 
@@ -552,9 +554,100 @@ static int submit_packet(PerThreadContext *p, AVCodecContext *user_avctx,
     pthread_mutex_unlock(&p->mutex);
 
     fctx->prev_thread = p;
-    fctx->next_decoding = (fctx->next_decoding + 1) % p->avctx->thread_count;
+    fctx->next_decoding = (fctx->next_decoding + 1) % fctx->nb_active;
 
     return 0;
+}
+
+static void stop_worker(PerThreadContext *p)
+{
+    pthread_mutex_lock(&p->mutex);
+    p->die = 1;
+    pthread_cond_signal(&p->input_cond);
+    pthread_mutex_unlock(&p->mutex);
+    pthread_join(p->thread, NULL);
+    p->thread_init = NEEDS_CLOSE;
+}
+
+static int init_worker_codec(PerThreadContext *p)
+{
+    const FFCodec *codec = ffcodec(p->avctx->codec);
+    int ret = codec->init ? codec->init(p->avctx) : 0;
+
+    if (ret >= 0 || (codec->caps_internal & FF_CODEC_CAP_INIT_CLEANUP))
+        p->thread_init = NEEDS_CLOSE;
+    return ret;
+}
+
+static int start_worker(PerThreadContext *p)
+{
+    int err;
+
+    if (p->thread_init == UNINITIALIZED) {
+        /* Match the eager path: codec init sees no side data, then receives
+         * the metadata saved at open, even if the stream changed since. */
+        AVCodecContext *copy = p->avctx;
+        AVFrameSideData **sd = copy->decoded_side_data;
+        int nb_sd = copy->nb_decoded_side_data;
+
+        copy->decoded_side_data = NULL;
+        copy->nb_decoded_side_data = 0;
+        err = init_worker_codec(p);
+        av_frame_side_data_free(&copy->decoded_side_data, &copy->nb_decoded_side_data);
+        copy->decoded_side_data = sd;
+        copy->nb_decoded_side_data = nb_sd;
+        if (err < 0)
+            return err;
+    }
+    p->die = 0;
+    err = pthread_create(&p->thread, NULL, frame_worker_thread, p);
+    if (err)
+        return AVERROR(err);
+    p->thread_init = INITIALIZED;
+    return 0;
+}
+
+static int frame_thread_target(const AVCodecContext *avctx)
+{
+    return avctx->frame_thread_target > 0 ?
+           av_clip(avctx->frame_thread_target, 2, avctx->thread_count) : avctx->thread_count;
+}
+
+/* Called with an empty ring. Codec copies and progress locks have stable
+ * addresses: a reference picture may still point to the worker that made it. */
+static void resize_workers(AVCodecContext *avctx, FrameThreadContext *fctx, int target)
+{
+    int old = fctx->nb_active;
+
+    if (target < old) {
+        for (int i = target; i < old; i++) {
+            PerThreadContext *p = &fctx->threads[i];
+
+            stop_worker(p);
+            av_packet_unref(p->avpkt);
+            decoded_frames_free(&p->df);
+        }
+        /* Return unused default frame buffers. Frames held by the codec or
+         * application keep their own references. */
+        av_refstruct_unref(&avctx->internal->pool);
+        for (int i = 0; i < avctx->thread_count; i++)
+            av_refstruct_unref(&fctx->threads[i].avctx->internal->pool);
+        fctx->nb_active = target;
+    } else {
+        while (fctx->nb_active < target) {
+            int ret = start_worker(&fctx->threads[fctx->nb_active]);
+            if (ret < 0) {
+                av_log(avctx, AV_LOG_WARNING, "Could not start another frame worker: %s\n",
+                       av_err2str(ret));
+                fctx->worker_limit = fctx->nb_active;
+                break;
+            }
+            fctx->nb_active++;
+        }
+    }
+    if (avctx->codec_type == AVMEDIA_TYPE_VIDEO)
+        avctx->delay = fctx->nb_active - 1;
+    av_log(avctx, AV_LOG_VERBOSE, "Active frame workers: %d -> %d\n", old, fctx->nb_active);
 }
 
 int ff_thread_receive_frame(AVCodecContext *avctx, AVFrame *frame, unsigned flags)
@@ -574,6 +667,17 @@ int ff_thread_receive_frame(AVCodecContext *avctx, AVFrame *frame, unsigned flag
     /* submit packets to threads while there are no buffered results to return */
     while (!fctx->df.nb_f && !fctx->result) {
         PerThreadContext *p;
+
+        /* At the wrap point, drain the old ring in order before changing its
+         * modulus. prev_thread still carries the most recently submitted state. */
+        if (!fctx->next_decoding && !avctx->internal->draining) {
+            int target = FFMIN(frame_thread_target(avctx), fctx->worker_limit);
+            if (target != fctx->nb_active) {
+                if (fctx->next_finished)
+                    goto wait_for_result;
+                resize_workers(avctx, fctx, target);
+            }
+        }
 
         if (fctx->next_decoding != fctx->next_finished &&
             (flags & AV_CODEC_RECEIVE_FRAME_FLAG_SYNCHRONOUS))
@@ -597,7 +701,7 @@ int ff_thread_receive_frame(AVCodecContext *avctx, AVFrame *frame, unsigned flag
 
     wait_for_result:
         p                   = &fctx->threads[fctx->next_finished];
-        fctx->next_finished = (fctx->next_finished + 1) % avctx->thread_count;
+        fctx->next_finished = (fctx->next_finished + 1) % fctx->nb_active;
 
         if (atomic_load(&p->state) != STATE_INPUT_READY) {
             pthread_mutex_lock(&p->progress_mutex);
@@ -763,14 +867,8 @@ av_cold void ff_frame_thread_free(AVCodecContext *avctx, int thread_count)
         AVCodecContext *ctx = p->avctx;
 
         if (ctx->internal) {
-            if (p->thread_init == INITIALIZED) {
-                pthread_mutex_lock(&p->mutex);
-                p->die = 1;
-                pthread_cond_signal(&p->input_cond);
-                pthread_mutex_unlock(&p->mutex);
-
-                pthread_join(p->thread, NULL);
-            }
+            if (p->thread_init == INITIALIZED)
+                stop_worker(p);
             if (codec->close && p->thread_init != UNINITIALIZED)
                 codec->close(ctx);
 
@@ -824,6 +922,7 @@ static av_cold int init_thread(PerThreadContext *p, int *threads_to_free,
                                const FFCodec *codec, int first)
 {
     AVCodecContext *copy;
+    int active = p - fctx->threads < fctx->nb_active;
     int err;
 
     atomic_init(&p->state, STATE_INPUT_READY);
@@ -889,15 +988,11 @@ static av_cold int init_thread(PerThreadContext *p, int *threads_to_free,
     if (!copy->internal->last_pkt_props)
         return AVERROR(ENOMEM);
 
-    if (codec->init) {
-        err = codec->init(copy);
-        if (err < 0) {
-            if (codec->caps_internal & FF_CODEC_CAP_INIT_CLEANUP)
-                p->thread_init = NEEDS_CLOSE;
+    if (active) {
+        err = init_worker_codec(p);
+        if (err < 0)
             return err;
-        }
     }
-    p->thread_init = NEEDS_CLOSE;
 
     if (first) {
         err = update_context_from_thread(avctx, copy, 1);
@@ -918,12 +1013,7 @@ static av_cold int init_thread(PerThreadContext *p, int *threads_to_free,
 
     atomic_init(&p->debug_threads, (copy->debug & FF_DEBUG_THREADS) != 0);
 
-    err = AVERROR(pthread_create(&p->thread, NULL, frame_worker_thread, p));
-    if (err < 0)
-        return err;
-    p->thread_init = INITIALIZED;
-
-    return 0;
+    return active ? start_worker(p) : 0;
 }
 
 av_cold int ff_frame_thread_init(AVCodecContext *avctx)
@@ -964,8 +1054,10 @@ av_cold int ff_frame_thread_init(AVCodecContext *avctx)
 
     fctx->async_lock = 1;
 
+    fctx->worker_limit = thread_count;
+    fctx->nb_active = frame_thread_target(avctx);
     if (codec->p.type == AVMEDIA_TYPE_VIDEO)
-        avctx->delay = avctx->thread_count - 1;
+        avctx->delay = fctx->nb_active - 1;
 
     fctx->threads = av_calloc(thread_count, sizeof(*fctx->threads));
     if (!fctx->threads) {
@@ -1014,7 +1106,8 @@ av_cold void ff_thread_flush(AVCodecContext *avctx)
         decoded_frames_flush(&p->df);
         p->result = 0;
 
-        avcodec_flush_buffers(p->avctx);
+        if (p->thread_init != UNINITIALIZED && i < fctx->worker_limit)
+            avcodec_flush_buffers(p->avctx);
     }
 }
 

@@ -31,7 +31,7 @@
 #include "libavutil/imgutils.h"
 #include "libavutil/timestamp.h"
 
-static int video_decode_example(const char *input_filename)
+static int video_decode_example(const char *input_filename, int adaptive)
 {
     const AVCodec *codec = NULL;
     AVCodecContext *ctx= NULL;
@@ -43,7 +43,7 @@ static int video_decode_example(const char *input_filename)
     int number_of_written_bytes;
     int video_stream;
     int byte_buffer_size;
-    int i = 0;
+    int i = 0, changes = 0;
     int result;
 
     result = avformat_open_input(&fmt_ctx, input_filename, NULL, NULL);
@@ -84,6 +84,10 @@ static int video_decode_example(const char *input_filename)
         return result;
     }
 
+    if (adaptive) {
+        ctx->thread_count = 4;
+        ctx->frame_thread_target = 2;
+    }
     result = avcodec_open2(ctx, codec, NULL);
     if (result < 0) {
         av_log(ctx, AV_LOG_ERROR, "Can't open decoder\n");
@@ -114,6 +118,13 @@ static int video_decode_example(const char *input_filename)
 
     result = 0;
     while (result >= 0) {
+        if (adaptive && i >= 2 && changes < 3) {
+            static const int targets[] = { 4, 2, 4 };
+            if (ctx->delay + 1 == targets[changes])
+                changes++;
+            if (changes < 3)
+                ctx->frame_thread_target = targets[changes];
+        }
         result = av_read_frame(fmt_ctx, pkt);
         if (result >= 0 && pkt->stream_index != video_stream) {
             av_packet_unref(pkt);
@@ -169,6 +180,10 @@ finish:
     avformat_close_input(&fmt_ctx);
     avcodec_free_context(&ctx);
     av_freep(&byte_buffer);
+    if (adaptive && changes != 3) {
+        av_log(NULL, AV_LOG_ERROR, "Decoder completed %d of 3 resizes\n", changes);
+        return AVERROR_INVALIDDATA;
+    }
     return 0;
 }
 
@@ -180,7 +195,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (video_decode_example(argv[1]) != 0)
+    if (video_decode_example(argv[1], argc > 2) != 0)
         return 1;
 
     return 0;

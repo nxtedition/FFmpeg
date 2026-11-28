@@ -388,6 +388,9 @@ int sch_demux_send(Scheduler *sch, unsigned demux_idx, struct AVPacket *pkt,
  */
 int sch_dec_receive(Scheduler *sch, unsigned dec_idx, struct AVPacket *pkt);
 
+/** Whether a consumer is currently blocked waiting for this decoder output. */
+int sch_dec_receiver_waiting(Scheduler *sch, unsigned dec_idx, unsigned out_idx);
+
 /**
  * Called by decoder tasks to send a decoded frame downstream.
  *

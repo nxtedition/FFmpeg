@@ -2258,7 +2258,7 @@ int sch_mux_receive(Scheduler *sch, unsigned mux_idx, AVPacket *pkt)
     av_assert0(mux_idx < sch->nb_mux);
     mux = &sch->mux[mux_idx];
 
-    ret = tq_receive(mux->queue, &stream_idx, pkt, 0);
+    ret = tq_receive(mux->queue, &stream_idx, pkt, 0, -1);
     pkt->stream_index = stream_idx;
     return ret;
 }
@@ -2352,7 +2352,7 @@ int sch_dec_receive(Scheduler *sch, unsigned dec_idx, AVPacket *pkt)
         dec->expect_end_ts = 0;
     }
 
-    ret = tq_receive(dec->queue, &dummy, pkt, 0);
+    ret = tq_receive(dec->queue, &dummy, pkt, 0, -1);
     av_assert0(dummy <= 0);
 
     // got a flush packet, on the next call to this function the decoder
@@ -2414,6 +2414,22 @@ finish:
     *dst_finished = 1;
 
     return AVERROR_EOF;
+}
+
+int sch_dec_receiver_waiting(Scheduler *sch, unsigned dec_idx, unsigned out_idx)
+{
+    SchDecOutput *out = &sch->dec[dec_idx].outputs[out_idx];
+
+    for (unsigned i = 0; i < out->nb_dst; i++) {
+        SchedulerNode dst = out->dst[i];
+        if (out->dst_finished[i])
+            continue;
+        if (dst.type == SCH_NODE_TYPE_FILTER_IN ?
+            tq_receiver_waiting(sch->filters[dst.idx].queue, dst.idx_stream) :
+            tq_receiver_waiting(sch->enc[dst.idx].queue, 0))
+            return 1;
+    }
+    return 0;
 }
 
 int sch_dec_send(Scheduler *sch, unsigned dec_idx,
@@ -2493,7 +2509,7 @@ int sch_enc_receive(Scheduler *sch, unsigned enc_idx, AVFrame *frame)
     av_assert0(enc_idx < sch->nb_enc);
     enc = &sch->enc[enc_idx];
 
-    ret = tq_receive(enc->queue, &dummy, frame, 0);
+    ret = tq_receive(enc->queue, &dummy, frame, 0, 0);
     av_assert0(dummy <= 0);
 
     return ret;
@@ -2604,7 +2620,7 @@ int sch_filter_receive(Scheduler *sch, unsigned fg_idx,
 
     if (*in_idx == fg->nb_inputs) {
         // drain incoming frames before waiting, to avoid blocking downstream
-        ret = tq_receive(fg->queue, &idx, frame, THREAD_QUEUE_FLAG_NO_BLOCK);
+        ret = tq_receive(fg->queue, &idx, frame, THREAD_QUEUE_FLAG_NO_BLOCK, -1);
         if (ret >= 0) {
             av_assert0(idx >= 0);
             *in_idx = idx;
@@ -2616,7 +2632,7 @@ int sch_filter_receive(Scheduler *sch, unsigned fg_idx,
     }
 
     while (1) {
-        ret = tq_receive(fg->queue, &idx, frame, 0);
+        ret = tq_receive(fg->queue, &idx, frame, 0, *in_idx);
         if (idx < 0)
             return AVERROR_EOF;
         else if (ret >= 0) {

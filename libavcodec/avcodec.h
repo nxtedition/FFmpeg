@@ -1955,6 +1955,15 @@ typedef struct AVCodecContext {
      * - decoding: Set by user.
      */
     enum AVDiscard skip_pred;
+    /**
+     * Desired number of active frame decoding workers. Zero uses thread_count.
+     * A positive value is bounded by thread_count, with a minimum of two when
+     * frame threading is active. Set before opening or between decoder calls.
+     * Changing the target preserves buffered frames and may take several calls.
+     * - encoding: unused
+     * - decoding: set by user
+     */
+    int frame_thread_target;
 } AVCodecContext;
 
 /**

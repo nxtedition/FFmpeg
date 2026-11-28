@@ -17,6 +17,10 @@
  */
 
 #include <stdbit.h>
+#include <inttypes.h>
+#include <stdio.h>
+
+#include "libavutil/thread.h"
 
 #include "libavutil/avassert.h"
 #include "libavutil/avstring.h"
@@ -40,6 +44,8 @@ typedef struct DecoderPriv {
     Decoder             dec;
 
     AVCodecContext     *dec_ctx;
+    unsigned            demand_samples, waiting_samples;
+    int64_t             last_adjustment, decode_time;
 
     AVFrame            *frame;
     AVFrame            *frame_tmp_ref;
@@ -705,10 +711,137 @@ static int transcode_subtitles(DecoderPriv *dp, const AVPacket *pkt,
     return process_subtitle(dp, frame);
 }
 
+#ifdef __linux__
+static uint64_t cgroup_memory_value(const char *dir, const char *name)
+{
+    char path[4096];
+    uint64_t value;
+    FILE *f;
+
+    if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= sizeof(path) ||
+        !(f = fopen(path, "r")))
+        return UINT64_MAX;
+    if (fscanf(f, "%"SCNu64, &value) != 1)
+        value = UINT64_MAX;
+    fclose(f);
+    return value;
+}
+
+static int memory_stalled(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    double avg = 0;
+    if (f) {
+        if (fscanf(f, "some avg10=%lf", &avg) != 1)
+            avg = 0;
+        fclose(f);
+    }
+    return avg >= 1.0;
+}
+
+static int low_memory(void)
+{
+    const char root[] = "/sys/fs/cgroup";
+    char dir[4096] = "/sys/fs/cgroup", line[4096], path[4096];
+    FILE *f = fopen("/proc/self/cgroup", "r");
+
+    if (f) {
+        while (fgets(line, sizeof(line), f)) {
+            if (!strncmp(line, "0::/", 4)) {
+                line[strcspn(line, "\n")] = 0;
+                if (snprintf(dir, sizeof(dir), "%s%s", root, line + 3) >= sizeof(dir) ||
+                    strstr(line + 3, "/../") || !strcmp(line + 3, "/.."))
+                    av_strlcpy(dir, root, sizeof(dir));
+                break;
+            }
+        }
+        fclose(f);
+    }
+
+    /* A parent can constrain an otherwise unlimited leaf. */
+    for (;;) {
+        uint64_t used = cgroup_memory_value(dir, "memory.current");
+        if (used != UINT64_MAX) {
+            uint64_t high = cgroup_memory_value(dir, "memory.high");
+            uint64_t max  = cgroup_memory_value(dir, "memory.max");
+            uint64_t limit = FFMIN(high, max);
+            if (limit != UINT64_MAX &&
+                used >= limit - FFMIN(limit / 10, UINT64_C(128) << 20))
+                return 1;
+            if (snprintf(path, sizeof(path), "%s/memory.pressure", dir) < sizeof(path) &&
+                memory_stalled(path))
+                return 1;
+        }
+        if (strlen(dir) <= sizeof(root) - 1)
+            break;
+        *strrchr(dir, '/') = 0;
+    }
+    f = fopen("/proc/meminfo", "r");
+    if (f) {
+        uint64_t avail = UINT64_MAX, total = 0;
+        while (fgets(line, sizeof(line), f) && (avail == UINT64_MAX || !total)) {
+            if (!strncmp(line, "MemTotal:", 9))
+                total = strtoull(line + 9, NULL, 10);
+            if (!strncmp(line, "MemAvailable:", 13))
+                avail = strtoull(line + 13, NULL, 10);
+        }
+        fclose(f);
+        if (total && avail <= FFMIN(total / 10, UINT64_C(128) << 10))
+            return 1;
+    }
+    return memory_stalled("/proc/pressure/memory");
+}
+#endif
+
+static void adapt_frame_threads(DecoderPriv *dp, unsigned out_idx)
+{
+    static AVMutex lock = AV_MUTEX_INITIALIZER;
+    static int64_t last_growth;
+#ifdef __linux__
+    static int64_t sampled, hold_until;
+#endif
+    int pressured = 0;
+    AVCodecContext *dec = dp->dec_ctx;
+    int64_t now = av_gettime_relative();
+
+    dp->demand_samples++;
+    dp->waiting_samples += sch_dec_receiver_waiting(dp->sch, dp->sch_idx, out_idx);
+    if (!dp->last_adjustment)
+        dp->last_adjustment = now;
+    if (now - dp->last_adjustment < 250000)
+        return;
+    /* Only one decoder probes a wider pipeline per interval, so all inputs
+     * cannot allocate against the same headroom sample. */
+    ff_mutex_lock(&lock);
+#ifdef __linux__
+    if (now - sampled >= 250000) {
+        sampled = now;
+        if (low_memory())
+            hold_until = now + 1000000;
+    }
+    pressured = now < hold_until;
+#endif
+    if (pressured) {
+        dec->frame_thread_target = 2;
+    } else if (dp->demand_samples >= 4 && dp->waiting_samples * 2 >= dp->demand_samples &&
+               dp->decode_time >= (now - dp->last_adjustment) / 4 &&
+               dec->frame_thread_target < dec->thread_count && now - last_growth >= 250000) {
+        dec->frame_thread_target++;
+        last_growth = now;
+    }
+    ff_mutex_unlock(&lock);
+    if (!pressured && dp->demand_samples < 4)
+        return;
+    dp->demand_samples = dp->waiting_samples = 0;
+    dp->decode_time = 0;
+    dp->last_adjustment = now;
+}
+
 static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
 {
     AVCodecContext *dec = dp->dec_ctx;
     const char *type_desc = av_get_media_type_string(dec->codec_type);
+    int64_t begin;
     int ret;
 
     if (dec->codec_type == AVMEDIA_TYPE_SUBTITLE)
@@ -732,7 +865,10 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
         fd->wallclock[LATENCY_PROBE_DEC_PRE] = av_gettime_relative();
     }
 
+    begin = dec->frame_thread_target ? av_gettime_relative() : 0;
     ret = avcodec_send_packet(dec, pkt);
+    if (begin)
+        dp->decode_time += av_gettime_relative() - begin;
     if (ret < 0 && !(ret == AVERROR_EOF && !pkt)) {
         // In particular, we don't expect AVERROR(EAGAIN), because we read all
         // decoded frames with avcodec_receive_frame() until done.
@@ -762,7 +898,10 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
         av_frame_unref(frame);
 
         update_benchmark(NULL);
+        begin = dec->frame_thread_target ? av_gettime_relative() : 0;
         ret = avcodec_receive_frame_flags(dec, frame, flags);
+        if (begin)
+            dp->decode_time += av_gettime_relative() - begin;
         update_benchmark("decode_%s %s", type_desc, dp->parent_name);
 
         if (ret == AVERROR(EAGAIN)) {
@@ -833,6 +972,8 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
                     return ret;
             }
 
+            if (dec->frame_thread_target && i == 0 && pkt)
+                adapt_frame_threads(dp, pos);
             ret = sch_dec_send(dp->sch, dp->sch_idx, pos, to_send);
             if (ret < 0) {
                 av_frame_unref(to_send);
@@ -1622,11 +1763,16 @@ static int dec_open(DecoderPriv *dp, AVDictionary **dec_opts,
     dp->apply_cropping          = dp->dec_ctx->apply_cropping;
     dp->dec_ctx->apply_cropping = 0;
 
+    if (adaptive_frame_threads && codec->type == AVMEDIA_TYPE_VIDEO &&
+        dp->hwaccel_id == HWACCEL_NONE)
+        dp->dec_ctx->frame_thread_target = 2;
     if ((ret = avcodec_open2(dp->dec_ctx, codec, NULL)) < 0) {
         av_log(dp, AV_LOG_ERROR, "Error while opening decoder: %s\n",
                av_err2str(ret));
         return ret;
     }
+    if (!(dp->dec_ctx->active_thread_type & FF_THREAD_FRAME))
+        dp->dec_ctx->frame_thread_target = 0;
 
     if (dp->dec_ctx->hw_device_ctx) {
         // Update decoder extra_hw_frames option to account for the

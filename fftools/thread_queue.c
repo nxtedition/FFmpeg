@@ -39,6 +39,7 @@ enum {
 
 struct ThreadQueue {
     int             choked;
+    unsigned        wanted; ///< Waiting stream plus one, under lock.
     int              *finished;
     unsigned int    nb_streams;
     size_t          queue_size;
@@ -231,7 +232,17 @@ static int receive_locked(ThreadQueue *tq, int *stream_idx,
     return nb_finished == tq->nb_streams ? AVERROR_EOF : AVERROR(EAGAIN);
 }
 
-int tq_receive(ThreadQueue *tq, int *stream_idx, void *data, int flags)
+int tq_receiver_waiting(ThreadQueue *tq, unsigned stream_idx)
+{
+    int waiting;
+    pthread_mutex_lock(&tq->lock);
+    waiting = !tq->choked && tq->wanted == stream_idx + 1 &&
+              !av_container_fifo_can_read(tq->fifo);
+    pthread_mutex_unlock(&tq->lock);
+    return waiting;
+}
+
+int tq_receive(ThreadQueue *tq, int *stream_idx, void *data, int flags, int wanted)
 {
     int ret;
 
@@ -243,7 +254,9 @@ int tq_receive(ThreadQueue *tq, int *stream_idx, void *data, int flags)
         ret = receive_locked(tq, stream_idx, data);
 
         if (ret == AVERROR(EAGAIN) && !(flags & THREAD_QUEUE_FLAG_NO_BLOCK)) {
+            tq->wanted = wanted + 1;
             pthread_cond_wait(&tq->cond_read, &tq->lock);
+            tq->wanted = 0;
             continue;
         }
 

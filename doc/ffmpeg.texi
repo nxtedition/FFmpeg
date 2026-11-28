@@ -1447,6 +1447,15 @@ Defines how many threads are used to process a filter pipeline. Each pipeline
 will produce a thread pool with this many threads available for parallel processing.
 The default is the number of available CPUs.
 
+@item -adaptive_frame_threads (@emph{global})
+Start software video frame decoders with at most two worker threads. Grow
+towards the input's @option{-threads} limit when the next stage repeatedly
+waits for frames. On Linux, memory pressure reduces the target to two. Other
+platforms support demand-based growth. Off by default.
+
+Changes take effect after buffered frames are returned in order. Codec
+reference pictures, frames held downstream and hardware surface pools have
+their own lifetimes.
 @item -filter_buffered_frames[:@var{media_type}] @var{nb_frames} (@emph{global})
 Defines the maximum number of buffered frames allowed in a filtergraph. Under
 normal circumstances, a filtergraph should not buffer more than a few frames,
