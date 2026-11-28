@@ -1120,7 +1120,7 @@ av_cold void ff_thread_flush(AVCodecContext *avctx)
         decoded_frames_flush(&p->df);
         p->result = 0;
 
-        if (p->thread_init != UNINITIALIZED && i < fctx->worker_limit)
+        if (p->thread_init != UNINITIALIZED && i < FFMAX(2, fctx->worker_limit))
             avcodec_flush_buffers(p->avctx);
     }
 }
