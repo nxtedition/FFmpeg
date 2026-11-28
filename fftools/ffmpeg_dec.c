@@ -727,6 +727,24 @@ static uint64_t cgroup_memory_value(const char *dir, const char *name)
     return value;
 }
 
+/* Page cache is charged to the group and fills it once the inputs exceed the
+ * limit. The kernel reclaims inactive file pages before they limit the group. */
+static uint64_t cgroup_inactive_file(const char *dir, int v1)
+{
+    const char *key = v1 ? "total_inactive_file" : "inactive_file";
+    char path[4096], name[64];
+    uint64_t value = 0;
+    FILE *f;
+
+    if (snprintf(path, sizeof(path), "%s/memory.stat", dir) >= sizeof(path) ||
+        !(f = fopen(path, "r")))
+        return 0;
+    while (fscanf(f, "%63s %"SCNu64, name, &value) == 2 && strcmp(name, key))
+        value = 0;
+    fclose(f);
+    return value;
+}
+
 static int memory_stalled(const char *path)
 {
     FILE *f = fopen(path, "r");
@@ -775,6 +793,7 @@ static int low_memory(void)
         uint64_t used = cgroup_memory_value(dir, v1 ? "memory.usage_in_bytes" : "memory.current");
         if (used != UINT64_MAX) {
             uint64_t limit = cgroup_memory_value(dir, v1 ? "memory.limit_in_bytes" : "memory.max");
+            used -= FFMIN(used, cgroup_inactive_file(dir, v1));
             if (!v1) {
                 uint64_t high = cgroup_memory_value(dir, "memory.high");
                 limit = FFMIN(limit, high);
