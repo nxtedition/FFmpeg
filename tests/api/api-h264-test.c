@@ -86,13 +86,16 @@ static int video_decode_example(const char *input_filename, int adaptive)
 
     if (adaptive) {
         ctx->thread_count = 4;
-        ctx->frame_thread_target = 2;
+        ctx->frame_thread_target = 1;
     }
     result = avcodec_open2(ctx, codec, NULL);
     if (result < 0) {
         av_log(ctx, AV_LOG_ERROR, "Can't open decoder\n");
         return result;
     }
+
+    if (adaptive && ctx->delay != 0)
+        return AVERROR_INVALIDDATA;
 
     fr = av_frame_alloc();
     if (!fr) {
@@ -119,7 +122,7 @@ static int video_decode_example(const char *input_filename, int adaptive)
     result = 0;
     while (result >= 0) {
         if (adaptive && i >= 2 && changes < 3) {
-            static const int targets[] = { 4, 2, 4 };
+            static const int targets[] = { 2, 1, 4 };
             if (ctx->delay + 1 == targets[changes])
                 changes++;
             if (changes < 3)

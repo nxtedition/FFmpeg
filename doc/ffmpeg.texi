@@ -1443,10 +1443,10 @@ of filter state. Generally useful to avoid corrupted yet decodable packets in li
 inputs. Default is false.
 
 @item -adaptive_frame_threads (@emph{global})
-Start software video frame decoders with at most two worker threads. Grow
+Start software video frame decoders with one worker thread. Grow
 towards the input's @option{-threads} limit when the next stage repeatedly
 waits for frames. On Linux, low memory headroom or sustained memory stalls
-reduce the target to two. The CLI checks host memory and the memory controller
+reduce the target to one. The CLI checks host memory and the memory controller
 on standard cgroup v1 or v2 mounts. Other platforms support demand-based growth.
 Off by default.
 

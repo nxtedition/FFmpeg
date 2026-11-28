@@ -842,7 +842,7 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
     pressured = now < hold_until;
 #endif
     if (pressured) {
-        dec->frame_thread_target = 2;
+        dec->frame_thread_target = 1;
     } else if (dp->demand_samples >= 4 && dp->waiting_samples * 2 >= dp->demand_samples &&
                dp->decode_time >= (now - dp->last_adjustment) / 4 &&
                dec->frame_thread_target < dec->thread_count && now - last_growth >= 250000) {
@@ -1785,7 +1785,7 @@ static int dec_open(DecoderPriv *dp, AVDictionary **dec_opts,
 
     if (adaptive_frame_threads && codec->type == AVMEDIA_TYPE_VIDEO &&
         dp->hwaccel_id == HWACCEL_NONE)
-        dp->dec_ctx->frame_thread_target = 2;
+        dp->dec_ctx->frame_thread_target = 1;
     if ((ret = avcodec_open2(dp->dec_ctx, codec, NULL)) < 0) {
         av_log(dp, AV_LOG_ERROR, "Error while opening decoder: %s\n",
                av_err2str(ret));

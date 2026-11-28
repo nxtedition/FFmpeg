@@ -78,6 +78,7 @@ typedef struct ThreadFrameProgress {
 typedef struct PerThreadContext {
     struct FrameThreadContext *parent;
 
+    struct PerThreadContext *job;   ///< Codec context assigned to this pthread, under mutex.
     pthread_t      thread;
     int            thread_init;
     unsigned       pthread_init_cnt;///< Number of successfully initialized mutexes/conditions
@@ -242,20 +243,25 @@ static void decoded_frames_free(DecodedFrames *df)
  */
 static attribute_align_arg void *frame_worker_thread(void *arg)
 {
-    PerThreadContext *p = arg;
-    AVCodecContext *avctx = p->avctx;
-    const FFCodec *codec = ffcodec(avctx->codec);
+    PerThreadContext *worker = arg;
+    const FFCodec *codec = ffcodec(worker->avctx->codec);
 
-    thread_set_name(p);
+    thread_set_name(worker);
 
-    pthread_mutex_lock(&p->mutex);
+    pthread_mutex_lock(&worker->mutex);
     while (1) {
+        PerThreadContext *p;
+        AVCodecContext *avctx;
         int ret;
 
-        while (atomic_load(&p->state) == STATE_INPUT_READY && !p->die)
-            pthread_cond_wait(&p->input_cond, &p->mutex);
+        while (!worker->job && !worker->die)
+            pthread_cond_wait(&worker->input_cond, &worker->mutex);
 
-        if (p->die) break;
+        if (worker->die) break;
+
+        p = worker->job;
+        worker->job = NULL;
+        avctx = p->avctx;
 
         if (!codec->update_thread_context)
             ff_thread_finish_setup(avctx);
@@ -329,7 +335,7 @@ alloc_fail:
         pthread_cond_signal(&p->output_cond);
         pthread_mutex_unlock(&p->progress_mutex);
     }
-    pthread_mutex_unlock(&p->mutex);
+    pthread_mutex_unlock(&worker->mutex);
 
     return NULL;
 }
@@ -495,11 +501,14 @@ static int submit_packet(PerThreadContext *p, AVCodecContext *user_avctx,
                          AVPacket *in_pkt)
 {
     FrameThreadContext *fctx = p->parent;
+    /* Frame codecs hand reference state to a distinct context between packets.
+     * A lone worker serves both contexts, one packet at a time. */
+    PerThreadContext *worker = fctx->nb_active == 1 ? fctx->threads : p;
     PerThreadContext *prev_thread = fctx->prev_thread;
     const AVCodec *codec = p->avctx->codec;
     int ret;
 
-    pthread_mutex_lock(&p->mutex);
+    pthread_mutex_lock(&worker->mutex);
 
     av_packet_unref(p->avpkt);
     av_packet_move_ref(p->avpkt, in_pkt);
@@ -509,7 +518,7 @@ static int submit_packet(PerThreadContext *p, AVCodecContext *user_avctx,
 
     ret = update_context_from_user(p->avctx, user_avctx);
     if (ret) {
-        pthread_mutex_unlock(&p->mutex);
+        pthread_mutex_unlock(&worker->mutex);
         return ret;
     }
     atomic_store_explicit(&p->debug_threads,
@@ -535,7 +544,7 @@ static int submit_packet(PerThreadContext *p, AVCodecContext *user_avctx,
                  * so retrying the drain packet can repeat this error forever. */
                 if (user_avctx->internal->draining)
                     user_avctx->internal->draining_done = 1;
-                pthread_mutex_unlock(&p->mutex);
+                pthread_mutex_unlock(&worker->mutex);
                 return ret;
             }
         }
@@ -550,11 +559,12 @@ static int submit_packet(PerThreadContext *p, AVCodecContext *user_avctx,
     }
 
     atomic_store(&p->state, STATE_SETTING_UP);
-    pthread_cond_signal(&p->input_cond);
-    pthread_mutex_unlock(&p->mutex);
+    worker->job = p;
+    pthread_cond_signal(&worker->input_cond);
+    pthread_mutex_unlock(&worker->mutex);
 
     fctx->prev_thread = p;
-    fctx->next_decoding = (fctx->next_decoding + 1) % fctx->nb_active;
+    fctx->next_decoding = (fctx->next_decoding + 1) % FFMAX(2, fctx->nb_active);
 
     return 0;
 }
@@ -612,7 +622,7 @@ static int start_worker(PerThreadContext *p)
 static int frame_thread_target(const AVCodecContext *avctx)
 {
     return avctx->frame_thread_target > 0 ?
-           av_clip(avctx->frame_thread_target, 2, avctx->thread_count) : avctx->thread_count;
+           av_clip(avctx->frame_thread_target, 1, avctx->thread_count) : avctx->thread_count;
 }
 
 /* Called with an empty ring. Codec copies and progress locks have stable
@@ -697,13 +707,13 @@ int ff_thread_receive_frame(AVCodecContext *avctx, AVFrame *frame, unsigned flag
              goto finish;
 
         /* do not return any frames until all threads have something to do */
-        if (fctx->next_decoding != fctx->next_finished &&
+        if (fctx->nb_active > 1 && fctx->next_decoding != fctx->next_finished &&
             !avctx->internal->draining)
             continue;
 
     wait_for_result:
         p                   = &fctx->threads[fctx->next_finished];
-        fctx->next_finished = (fctx->next_finished + 1) % fctx->nb_active;
+        fctx->next_finished = (fctx->next_finished + 1) % FFMAX(2, fctx->nb_active);
 
         if (atomic_load(&p->state) != STATE_INPUT_READY) {
             pthread_mutex_lock(&p->progress_mutex);
@@ -992,7 +1002,7 @@ static av_cold int init_thread(PerThreadContext *p, int *threads_to_free,
 
     /* avcodec_open2() holds the global init lock here. A codec requiring
      * that lock may defer its pthread, but not its init callback. */
-    if (active || (codec->caps_internal & FF_CODEC_CAP_NOT_INIT_THREADSAFE)) {
+    if (active || p == &fctx->threads[1] || (codec->caps_internal & FF_CODEC_CAP_NOT_INIT_THREADSAFE)) {
         err = init_worker_codec(p);
         if (err < 0)
             return err;
