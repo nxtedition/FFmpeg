@@ -593,11 +593,13 @@ static int start_worker(PerThreadContext *p)
         copy->decoded_side_data = NULL;
         copy->nb_decoded_side_data = 0;
         err = init_worker_codec(p);
+        if (err < 0) {
+            av_frame_side_data_free(&sd, &nb_sd);
+            return err;
+        }
         av_frame_side_data_free(&copy->decoded_side_data, &copy->nb_decoded_side_data);
         copy->decoded_side_data = sd;
         copy->nb_decoded_side_data = nb_sd;
-        if (err < 0)
-            return err;
     }
     p->die = 0;
     err = pthread_create(&p->thread, NULL, frame_worker_thread, p);
@@ -988,7 +990,9 @@ static av_cold int init_thread(PerThreadContext *p, int *threads_to_free,
     if (!copy->internal->last_pkt_props)
         return AVERROR(ENOMEM);
 
-    if (active) {
+    /* avcodec_open2() holds the global init lock here. A codec requiring
+     * that lock may defer its pthread, but not its init callback. */
+    if (active || (codec->caps_internal & FF_CODEC_CAP_NOT_INIT_THREADSAFE)) {
         err = init_worker_codec(p);
         if (err < 0)
             return err;

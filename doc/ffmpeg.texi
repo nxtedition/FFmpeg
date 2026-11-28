@@ -1442,20 +1442,23 @@ gets dropped instead of leading to filtergraph reinitialization, as that would l
 of filter state. Generally useful to avoid corrupted yet decodable packets in live streaming
 inputs. Default is false.
 
+@item -adaptive_frame_threads (@emph{global})
+Start software video frame decoders with at most two worker threads. Grow
+towards the input's @option{-threads} limit when the next stage repeatedly
+waits for frames. On Linux, low memory headroom or sustained memory stalls
+reduce the target to two. The CLI checks host memory and the memory controller
+on standard cgroup v1 or v2 mounts. Other platforms support demand-based growth.
+Off by default.
+
+Changes take effect after buffered frames are returned in order. Codec
+reference pictures, frames held downstream and hardware surface pools have
+their own lifetimes.
+
 @item -filter_threads @var{nb_threads} (@emph{global})
 Defines how many threads are used to process a filter pipeline. Each pipeline
 will produce a thread pool with this many threads available for parallel processing.
 The default is the number of available CPUs.
 
-@item -adaptive_frame_threads (@emph{global})
-Start software video frame decoders with at most two worker threads. Grow
-towards the input's @option{-threads} limit when the next stage repeatedly
-waits for frames. On Linux, memory pressure reduces the target to two. Other
-platforms support demand-based growth. Off by default.
-
-Changes take effect after buffered frames are returned in order. Codec
-reference pictures, frames held downstream and hardware surface pools have
-their own lifetimes.
 @item -filter_buffered_frames[:@var{media_type}] @var{nb_frames} (@emph{global})
 Defines the maximum number of buffered frames allowed in a filtergraph. Under
 normal circumstances, a filtergraph should not buffer more than a few frames,

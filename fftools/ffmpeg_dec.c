@@ -741,38 +741,52 @@ static int memory_stalled(const char *path)
 
 static int low_memory(void)
 {
-    const char root[] = "/sys/fs/cgroup";
-    char dir[4096] = "/sys/fs/cgroup", line[4096], path[4096];
+    const char *root = "/sys/fs/cgroup";
+    char dir[4096], membership[4096] = "", line[4096], path[4096];
+    int v1 = 0;
     FILE *f = fopen("/proc/self/cgroup", "r");
 
     if (f) {
         while (fgets(line, sizeof(line), f)) {
-            if (!strncmp(line, "0::/", 4)) {
-                line[strcspn(line, "\n")] = 0;
-                if (snprintf(dir, sizeof(dir), "%s%s", root, line + 3) >= sizeof(dir) ||
-                    strstr(line + 3, "/../") || !strcmp(line + 3, "/.."))
-                    av_strlcpy(dir, root, sizeof(dir));
-                break;
+            char *controllers = strchr(line, ':'), *group;
+            if (!controllers || !(group = strchr(++controllers, ':')) || group[1] != '/')
+                continue;
+            *group++ = 0;
+            if (*controllers) {
+                if (!av_match_name("memory", controllers))
+                    continue;
+                v1 = 1;
+                root = "/sys/fs/cgroup/memory";
             }
+            group[strcspn(group, "\n")] = 0;
+            av_strlcpy(membership, group, sizeof(membership));
+            if (v1)
+                break;
         }
         fclose(f);
     }
+    if (snprintf(dir, sizeof(dir), "%s%s", root, membership) >= sizeof(dir) ||
+        strstr(membership, "/../") || !strcmp(membership, "/.."))
+        av_strlcpy(dir, root, sizeof(dir));
 
-    /* A parent can constrain an otherwise unlimited leaf. */
+    /* A parent can constrain an otherwise unlimited leaf. The mount root
+     * also covers container namespaces which hide the host-side parents. */
     for (;;) {
-        uint64_t used = cgroup_memory_value(dir, "memory.current");
+        uint64_t used = cgroup_memory_value(dir, v1 ? "memory.usage_in_bytes" : "memory.current");
         if (used != UINT64_MAX) {
-            uint64_t high = cgroup_memory_value(dir, "memory.high");
-            uint64_t max  = cgroup_memory_value(dir, "memory.max");
-            uint64_t limit = FFMIN(high, max);
+            uint64_t limit = cgroup_memory_value(dir, v1 ? "memory.limit_in_bytes" : "memory.max");
+            if (!v1) {
+                uint64_t high = cgroup_memory_value(dir, "memory.high");
+                limit = FFMIN(limit, high);
+                if (snprintf(path, sizeof(path), "%s/memory.pressure", dir) < sizeof(path) &&
+                    memory_stalled(path))
+                    return 1;
+            }
             if (limit != UINT64_MAX &&
                 used >= limit - FFMIN(limit / 10, UINT64_C(128) << 20))
                 return 1;
-            if (snprintf(path, sizeof(path), "%s/memory.pressure", dir) < sizeof(path) &&
-                memory_stalled(path))
-                return 1;
         }
-        if (strlen(dir) <= sizeof(root) - 1)
+        if (strlen(dir) <= strlen(root))
             break;
         *strrchr(dir, '/') = 0;
     }
@@ -793,7 +807,7 @@ static int low_memory(void)
 }
 #endif
 
-static void adapt_frame_threads(DecoderPriv *dp, unsigned out_idx)
+static void adapt_frame_threads(DecoderPriv *dp, unsigned outputs)
 {
     static AVMutex lock = AV_MUTEX_INITIALIZER;
     static int64_t last_growth;
@@ -805,7 +819,13 @@ static void adapt_frame_threads(DecoderPriv *dp, unsigned out_idx)
     int64_t now = av_gettime_relative();
 
     dp->demand_samples++;
-    dp->waiting_samples += sch_dec_receiver_waiting(dp->sch, dp->sch_idx, out_idx);
+    while (outputs) {
+        if (sch_dec_receiver_waiting(dp->sch, dp->sch_idx, stdc_trailing_zeros(outputs))) {
+            dp->waiting_samples++;
+            break;
+        }
+        outputs &= outputs - 1;
+    }
     if (!dp->last_adjustment)
         dp->last_adjustment = now;
     if (now - dp->last_adjustment < 250000)
@@ -955,6 +975,9 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
 
         dp->dec.frames_decoded++;
 
+        if (dec->frame_thread_target && pkt && outputs_mask)
+            adapt_frame_threads(dp, outputs_mask);
+
         for (int i = 0; i < stdc_count_ones(outputs_mask); i++) {
             AVFrame *to_send = frame;
             int pos;
@@ -972,8 +995,6 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
                     return ret;
             }
 
-            if (dec->frame_thread_target && i == 0 && pkt)
-                adapt_frame_threads(dp, pos);
             ret = sch_dec_send(dp->sch, dp->sch_idx, pos, to_send);
             if (ret < 0) {
                 av_frame_unref(to_send);
