@@ -1447,7 +1447,8 @@ Start software video frame decoders with one worker thread. Grow
 towards the input's @option{-threads} limit when the next stage repeatedly
 waits for frames. When consumers consistently have frames queued from this
 decoder and rarely wait for it, retire one worker at a time. On Linux, low
-memory headroom or sustained memory stalls reduce the target directly to one.
+memory headroom or memory stalls that block every running task reduce the
+target directly to one.
 The CLI checks host memory and the memory controller on standard cgroup v1 or
 v2 mounts.
 Off by default.

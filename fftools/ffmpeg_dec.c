@@ -745,13 +745,17 @@ static uint64_t cgroup_inactive_file(const char *dir, int v1)
     return value;
 }
 
+/* Reclaiming clean page cache stalls the reading thread, which PSI counts as
+ * "some". Only stalls of every non-idle task in the group count as pressure. */
 static int memory_stalled(const char *path)
 {
     FILE *f = fopen(path, "r");
+    char line[256];
     double avg = 0;
     if (f) {
-        if (fscanf(f, "some avg10=%lf", &avg) != 1)
-            avg = 0;
+        while (fgets(line, sizeof(line), f))
+            if (sscanf(line, "full avg10=%lf", &avg) == 1)
+                break;
         fclose(f);
     }
     return avg >= 1.0;
