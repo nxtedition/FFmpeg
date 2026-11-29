@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <stdatomic.h>
 #include <stdbit.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -65,6 +66,7 @@ typedef struct DecoderPriv {
     int                 flags;
     int                 apply_cropping;
 
+    atomic_int          hwaccel_negotiated;
     enum HWAccelID      hwaccel_id;
     enum AVHWDeviceType hwaccel_device_type;
     enum AVPixelFormat  hwaccel_output_format;
@@ -196,6 +198,8 @@ static int dec_alloc(DecoderPriv **pdec, Scheduler *sch, int send_end_ts)
     dp->last_filter_in_rescale_delta = AV_NOPTS_VALUE;
     dp->last_frame_pts               = AV_NOPTS_VALUE;
     dp->last_frame_tb                = (AVRational){ 1, 1 };
+
+    atomic_init(&dp->hwaccel_negotiated, 0);
 
     ret = sch_add_dec(sch, decoder_thread, dp, send_end_ts);
     if (ret < 0)
@@ -413,8 +417,10 @@ static int hwaccel_format_matches(const DecoderPriv *dp, enum AVPixelFormat fmt)
 static int video_frame_process(DecoderPriv *dp, AVFrame *frame,
                                uintptr_t *outputs_mask)
 {
-    // Frames queued before decoder reinitialization can still be hardware frames.
-    if (frame->hw_frames_ctx && hwaccel_format_matches(dp, frame->format)) {
+    // Dedicated decoders may return hardware frames without calling get_format().
+    if (frame->hw_frames_ctx &&
+        atomic_load_explicit(&dp->hwaccel_negotiated, memory_order_relaxed) &&
+        hwaccel_format_matches(dp, frame->format)) {
         int err = hwaccel_retrieve_data(dp->dec_ctx, frame);
         if (err < 0)
             return err;
@@ -1732,6 +1738,8 @@ static enum AVPixelFormat get_format(AVCodecContext *s, const enum AVPixelFormat
     }
 
     if (hwaccel_pix_fmt != AV_PIX_FMT_NONE) {
+        // Queued hardware frames can outlive this negotiation, including a fallback to software.
+        atomic_store_explicit(&dp->hwaccel_negotiated, 1, memory_order_relaxed);
         if (dp->hwaccel_output_format != AV_PIX_FMT_NONE &&
             dp->hwaccel_output_format != hwaccel_pix_fmt &&
             (av_pix_fmt_desc_get(dp->hwaccel_output_format)->flags & AV_PIX_FMT_FLAG_HWACCEL))
