@@ -46,6 +46,7 @@ typedef struct DecoderPriv {
     AVCodecContext     *dec_ctx;
     unsigned            demand_samples, waiting_samples, buffered_samples;
     int64_t             last_adjustment, decode_time, buffered_since;
+    const char         *last_thread_reason;
 
     AVFrame            *frame;
     AVFrame            *frame_tmp_ref;
@@ -846,7 +847,9 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
     static int cpu_busy;
 #endif
     int pressured = 0, demand = -1;
+    const char *reason = NULL;
     AVCodecContext *dec = dp->dec_ctx;
+    int previous_target = dec->frame_thread_target;
     int64_t now = av_gettime_relative();
 
     while (outputs) {
@@ -863,6 +866,8 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
         dp->last_adjustment = now;
     if (now - dp->last_adjustment < 250000)
         return;
+    if (dp->demand_samples >= 4)
+        reason = "steady demand";
     /* Only one decoder probes a wider pipeline per interval, so all inputs
      * cannot allocate against the same headroom sample. */
     ff_mutex_lock(&lock);
@@ -877,6 +882,7 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
     if (dp->demand_samples >= 4 && !pressured && dec->frame_thread_target > 1 &&
         dp->buffered_samples * 4 >= dp->demand_samples * 3 &&
         dp->waiting_samples * 8 <= dp->demand_samples) {
+        reason = "consumers buffered";
         if (!dp->buffered_since)
             dp->buffered_since = dp->last_adjustment;
         if (now - dp->buffered_since >= 1000000) {
@@ -887,9 +893,12 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
         dp->buffered_since = 0;
     }
     if (pressured) {
+        reason = "memory pressure";
         dec->frame_thread_target = 1;
 #ifdef __linux__
     } else if (cpu_busy) {
+        if (dec->frame_thread_target == previous_target)
+            reason = "CPU pressure";
         /* Give the stall average time to respond to each reduction. */
         if (!dp->buffered_since && dec->frame_thread_target > 1 &&
             now - last_cpu_shrink >= 3000000) {
@@ -897,13 +906,30 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
             last_cpu_shrink = now;
         }
 #endif
-    } else if (dp->demand_samples >= 4 && dp->waiting_samples * 2 >= dp->demand_samples &&
-               dp->decode_time >= (now - dp->last_adjustment) / 4 &&
-               dec->frame_thread_target < dec->thread_count && now - last_growth >= 250000) {
-        dec->frame_thread_target++;
-        last_growth = now;
+    } else if (dp->demand_samples >= 4 && dp->waiting_samples * 2 >= dp->demand_samples) {
+        if (dp->decode_time < (now - dp->last_adjustment) / 4) {
+            reason = "low decoder time";
+        } else if (dec->frame_thread_target >= dec->thread_count) {
+            reason = "thread limit";
+        } else if (now - last_growth < 250000) {
+            reason = "growth cooldown";
+        } else {
+            reason = "consumer waiting";
+            dec->frame_thread_target++;
+            last_growth = now;
+        }
     }
     ff_mutex_unlock(&lock);
+
+    if (reason && (previous_target != dec->frame_thread_target ||
+                   !dp->last_thread_reason || strcmp(dp->last_thread_reason, reason))) {
+        av_log(dp, AV_LOG_DEBUG, "Adaptive frame threads: target %d -> %d (limit %d), %s, "
+               "waiting %u/%u, buffered %u/%u, decode %"PRId64"/%"PRId64" us\n",
+               previous_target, dec->frame_thread_target, dec->thread_count, reason,
+               dp->waiting_samples, dp->demand_samples, dp->buffered_samples, dp->demand_samples,
+               dp->decode_time, now - dp->last_adjustment);
+        dp->last_thread_reason = reason;
+    }
     if (!pressured && dp->demand_samples < 4)
         return;
     dp->demand_samples = dp->waiting_samples = dp->buffered_samples = 0;
@@ -1847,6 +1873,9 @@ static int dec_open(DecoderPriv *dp, AVDictionary **dec_opts,
     }
     if (!(dp->dec_ctx->active_thread_type & FF_THREAD_FRAME))
         dp->dec_ctx->frame_thread_target = 0;
+    if (dp->dec_ctx->frame_thread_target)
+        av_log(dp, AV_LOG_DEBUG, "Adaptive frame threads: initial target %d (limit %d)\n",
+               dp->dec_ctx->frame_thread_target, dp->dec_ctx->thread_count);
 
     if (dp->dec_ctx->hw_device_ctx) {
         // Update decoder extra_hw_frames option to account for the

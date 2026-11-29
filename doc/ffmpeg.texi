@@ -1453,7 +1453,8 @@ The CLI checks host memory and the memory controller on standard cgroup v1 or
 v2 mounts. When all runnable tasks in the decoder's cgroup are waiting for CPU
 for at least 15% of a 10-second average, pause growth and retire at most one
 worker per process every three seconds. This requires cgroup v2 CPU pressure
-information.
+information. Use @option{-loglevel debug} to see each decoder's target,
+the reason for a change or hold, and the sampled consumer demand.
 Off by default.
 
 Changes take effect after buffered frames are returned in order. Codec
