@@ -747,7 +747,7 @@ static uint64_t cgroup_inactive_file(const char *dir, int v1)
 
 /* Reclaiming clean page cache stalls the reading thread, which PSI counts as
  * "some". Only stalls of every non-idle task in the group count as pressure. */
-static int memory_stalled(const char *path)
+static double full_stall_avg10(const char *path)
 {
     FILE *f = fopen(path, "r");
     char line[256];
@@ -758,32 +758,39 @@ static int memory_stalled(const char *path)
                 break;
         fclose(f);
     }
-    return avg >= 1.0;
+    return avg;
 }
 
-static int low_memory(void)
+static int sample_linux_pressure(int *cpu_busy)
 {
     const char *root = "/sys/fs/cgroup";
     char dir[4096], membership[4096] = "", line[4096], path[4096];
     int v1 = 0;
     FILE *f = fopen("/proc/self/cgroup", "r");
 
+    *cpu_busy = 0;
     if (f) {
         while (fgets(line, sizeof(line), f)) {
             char *controllers = strchr(line, ':'), *group;
             if (!controllers || !(group = strchr(++controllers, ':')) || group[1] != '/')
                 continue;
             *group++ = 0;
-            if (*controllers) {
+            group[strcspn(group, "\n")] = 0;
+            if (!*controllers) {
+                /* CPU full is meaningful per cgroup, where all runnable
+                 * tasks can lose CPU time to a quota or to other work. */
+                const char *unified = strstr(group, "/../") || !strcmp(group, "/..") ? "" : group;
+                if (snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cpu.pressure", unified) < sizeof(path))
+                    *cpu_busy = full_stall_avg10(path) >= 15.0;
+                if (v1)
+                    continue;
+            } else {
                 if (!av_match_name("memory", controllers))
                     continue;
                 v1 = 1;
                 root = "/sys/fs/cgroup/memory";
             }
-            group[strcspn(group, "\n")] = 0;
             av_strlcpy(membership, group, sizeof(membership));
-            if (v1)
-                break;
         }
         fclose(f);
     }
@@ -802,7 +809,7 @@ static int low_memory(void)
                 uint64_t high = cgroup_memory_value(dir, "memory.high");
                 limit = FFMIN(limit, high);
                 if (snprintf(path, sizeof(path), "%s/memory.pressure", dir) < sizeof(path) &&
-                    memory_stalled(path))
+                    full_stall_avg10(path) >= 1.0)
                     return 1;
             }
             if (limit != UINT64_MAX &&
@@ -826,7 +833,7 @@ static int low_memory(void)
         if (total && avail <= FFMIN(total / 10, UINT64_C(128) << 10))
             return 1;
     }
-    return memory_stalled("/proc/pressure/memory");
+    return full_stall_avg10("/proc/pressure/memory") >= 1.0;
 }
 #endif
 
@@ -835,7 +842,8 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
     static AVMutex lock = AV_MUTEX_INITIALIZER;
     static int64_t last_growth;
 #ifdef __linux__
-    static int64_t sampled, hold_until;
+    static int64_t sampled, hold_until, last_cpu_shrink;
+    static int cpu_busy;
 #endif
     int pressured = 0, demand = -1;
     AVCodecContext *dec = dp->dec_ctx;
@@ -861,7 +869,7 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
 #ifdef __linux__
     if (now - sampled >= 250000) {
         sampled = now;
-        if (low_memory())
+        if (sample_linux_pressure(&cpu_busy))
             hold_until = now + 1000000;
     }
     pressured = now < hold_until;
@@ -880,6 +888,15 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
     }
     if (pressured) {
         dec->frame_thread_target = 1;
+#ifdef __linux__
+    } else if (cpu_busy) {
+        /* Give the stall average time to respond to each reduction. */
+        if (!dp->buffered_since && dec->frame_thread_target > 1 &&
+            now - last_cpu_shrink >= 3000000) {
+            dec->frame_thread_target--;
+            last_cpu_shrink = now;
+        }
+#endif
     } else if (dp->demand_samples >= 4 && dp->waiting_samples * 2 >= dp->demand_samples &&
                dp->decode_time >= (now - dp->last_adjustment) / 4 &&
                dec->frame_thread_target < dec->thread_count && now - last_growth >= 250000) {

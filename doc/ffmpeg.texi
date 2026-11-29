@@ -1450,7 +1450,10 @@ decoder and rarely wait for it, retire one worker at a time. On Linux, low
 memory headroom or memory stalls that block every running task reduce the
 target directly to one.
 The CLI checks host memory and the memory controller on standard cgroup v1 or
-v2 mounts.
+v2 mounts. When all runnable tasks in the decoder's cgroup are waiting for CPU
+for at least 15% of a 10-second average, pause growth and retire at most one
+worker per process every three seconds. This requires cgroup v2 CPU pressure
+information.
 Off by default.
 
 Changes take effect after buffered frames are returned in order. Codec
