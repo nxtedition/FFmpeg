@@ -1471,7 +1471,7 @@ sustained CPU pressure with quota throttling, retire one slot per
 @option{interval}. CPU thresholds are shared with adaptive frame threading.
 Slice adaptation uses CPU signals only. Idle slice workers stay asleep in
 their existing pool. The default is off. Supported decoders are H.264,
-HEVC, VP9, ProRes, DNxHD and FFV1.
+HEVC, MPEG-2 video (including XDCAM HD422), VP9, ProRes, DNxHD and FFV1.
 
 @item -adaptive_thread_options @var{key=value:key=value} (@emph{global})
 Tune the adaptive decoder policy. Percentages range from 0 to 100. Setting
