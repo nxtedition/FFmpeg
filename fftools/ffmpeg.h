@@ -770,6 +770,8 @@ extern float max_error_rate;
 
 extern char *filter_nbthreads;
 extern int adaptive_frame_threads;
+void dec_thread_policy_init(void);
+int opt_adaptive_thread_options(void *optctx, const char *opt, const char *arg);
 extern int filter_complex_nbthreads;
 extern int filter_buffered_frames[AVMEDIA_TYPE_NB];
 extern int vstats_version;

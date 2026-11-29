@@ -1461,6 +1461,8 @@ int ffmpeg_parse_options(int argc, char **argv, Scheduler *sch)
     const char *errmsg = NULL;
     int ret;
 
+    dec_thread_policy_init();
+
     memset(&octx, 0, sizeof(octx));
 
     /* split the commandline into an internal representation */
@@ -1791,9 +1793,12 @@ const OptionDef options[] = {
     { "filter_complex",         OPT_TYPE_FUNC, OPT_FUNC_ARG | OPT_EXPERT,
         { .func_arg = opt_filter_complex },
         "create a complex filtergraph", "graph_description" },
+    { "adaptive_thread_options", OPT_TYPE_FUNC, OPT_FUNC_ARG | OPT_EXPERT,
+        { .func_arg = opt_adaptive_thread_options },
+        "set adaptive decoder thread policy thresholds", "key=value:..." },
     { "adaptive_frame_threads", OPT_TYPE_BOOL, OPT_EXPERT,
         { &adaptive_frame_threads },
-        "adapt software video decoder frame threads to demand and memory pressure" },
+        "adapt software video decoder frame threads to demand and resource pressure" },
     { "filter_complex_threads", OPT_TYPE_INT, OPT_EXPERT,
         { &filter_complex_nbthreads },
         "number of threads for -filter_complex" },
