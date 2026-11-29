@@ -1964,6 +1964,16 @@ typedef struct AVCodecContext {
      * - decoding: set by user
      */
     int frame_thread_target;
+
+    /**
+     * Maximum parallel slice jobs for decoders with AV_CODEC_CAP_SLICE_THREAD_LIMIT.
+     * Zero uses the configured thread count. Set before opening or between
+     * decoder calls. The worker pool stays allocated. A codec may run its main
+     * callback concurrently with the slice jobs.
+     * - encoding: unused
+     * - decoding: set by user
+     */
+    int slice_thread_target;
 } AVCodecContext;
 
 /**

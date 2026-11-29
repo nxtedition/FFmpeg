@@ -52,6 +52,9 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
  */
 int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_main);
 
+/** Like execute2, limiting simultaneous jobs to limit when positive. */
+int avpriv_slicethread_execute_with_limit(AVSliceThread *ctx, int nb_jobs, int execute_main, int limit);
+
 /**
  * Destroy slice threading context.
  * @param pctx pointer to context

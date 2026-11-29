@@ -770,6 +770,7 @@ extern float max_error_rate;
 
 extern char *filter_nbthreads;
 extern int adaptive_frame_threads;
+extern int adaptive_slice_threads;
 void dec_thread_policy_init(void);
 int opt_adaptive_thread_options(void *optctx, const char *opt, const char *arg);
 extern int filter_complex_nbthreads;

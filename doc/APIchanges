@@ -6,7 +6,8 @@ API changes, most recent first:
   Add AV_CPU_FLAG_AVXVNNI.
 
 2026-11-xx - xxxxxxxxxx - lavc 63.29.100 - avcodec.h
-  Add AVCodecContext.frame_thread_target for resizing frame decoding.
+  Add AVCodecContext.frame_thread_target for resizing frame decoding and
+  AVCodecContext.slice_thread_target for decoders with AV_CODEC_CAP_SLICE_THREAD_LIMIT.
 
 2026-11-xx - xxxxxxxxxx - lavf 63.20.101 - avformat.h
   With AVSEEK_FLAG_PREROLL set, avformat_seek_file() and av_seek_frame()

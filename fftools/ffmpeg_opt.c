@@ -72,6 +72,7 @@ int stdin_interaction = 1;
 float max_error_rate  = 2.0/3;
 char *filter_nbthreads;
 int adaptive_frame_threads;
+int adaptive_slice_threads;
 int filter_complex_nbthreads = 0;
 int filter_buffered_frames[AVMEDIA_TYPE_NB] = {0};
 int vstats_version = 2;
@@ -1796,6 +1797,9 @@ const OptionDef options[] = {
     { "adaptive_thread_options", OPT_TYPE_FUNC, OPT_FUNC_ARG | OPT_EXPERT,
         { .func_arg = opt_adaptive_thread_options },
         "set adaptive decoder thread policy thresholds", "key=value:..." },
+    { "adaptive_slice_threads", OPT_TYPE_BOOL, OPT_EXPERT,
+        { &adaptive_slice_threads },
+        "adapt software video decoder slice parallelism to CPU pressure" },
     { "adaptive_frame_threads", OPT_TYPE_BOOL, OPT_EXPERT,
         { &adaptive_frame_threads },
         "adapt software video decoder frame threads to demand and resource pressure" },

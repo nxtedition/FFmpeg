@@ -160,6 +160,11 @@
  * Reconstructed frame output is enabled by the AV_CODEC_FLAG_RECON_FRAME flag.
  */
 #define AV_CODEC_CAP_ENCODER_RECON_FRAME (1 << 22)
+/**
+ * Decoder slice jobs can run with fewer workers than the configured pool.
+ * @see AVCodecContext.slice_thread_target
+ */
+#define AV_CODEC_CAP_SLICE_THREAD_LIMIT (1 << 23)
 
 /**
  * AVProfile.

@@ -953,7 +953,7 @@ static int sample_linux_pressure(enum CPUState *cpu, int memory, int64_t now)
 }
 #endif
 
-static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
+static void adapt_decoder_threads(DecoderPriv *dp, uintptr_t outputs)
 {
     static AVMutex lock = AV_MUTEX_INITIALIZER;
     static int64_t last_growth;
@@ -965,19 +965,23 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
     int pressured = 0, demand = -1;
     const char *reason = NULL;
     AVCodecContext *dec = dp->dec_ctx;
-    int previous_target = dec->frame_thread_target;
+    int slice = dec->slice_thread_target > 0;
+    int *target = slice ? &dec->slice_thread_target : &dec->frame_thread_target;
+    int previous_target = *target;
     int64_t now = av_gettime_relative();
 
-    while (outputs) {
-        int out_demand = sch_dec_output_demand(dp->sch, dp->sch_idx, stdc_trailing_zeros(outputs));
-        demand = FFMAX(demand, out_demand);
-        if (demand > 0)
-            break;
-        outputs &= outputs - 1;
+    if (!slice) {
+        while (outputs) {
+            int out_demand = sch_dec_output_demand(dp->sch, dp->sch_idx, stdc_trailing_zeros(outputs));
+            demand = FFMAX(demand, out_demand);
+            if (demand > 0)
+                break;
+            outputs &= outputs - 1;
+        }
+        dp->demand_samples++;
+        dp->waiting_samples  += demand > 0;
+        dp->buffered_samples += demand < 0;
     }
-    dp->demand_samples++;
-    dp->waiting_samples  += demand > 0;
-    dp->buffered_samples += demand < 0;
     if (!dp->last_adjustment)
         dp->last_adjustment = now;
     if (now - dp->last_adjustment < policy.interval)
@@ -990,21 +994,22 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
 #ifdef __linux__
     if (now - sampled >= policy.interval) {
         sampled = now;
-        memory_low = sample_linux_pressure(&cpu, policy.memory_psi > 0 ||
-                                           (policy.memory_headroom > 0 && policy.memory_headroom_bytes), now);
+        memory_low = sample_linux_pressure(&cpu, adaptive_frame_threads &&
+                                           (policy.memory_psi > 0 ||
+                                            (policy.memory_headroom > 0 && policy.memory_headroom_bytes)), now);
         if (memory_low)
             hold_until = now + policy.memory_hold;
     }
-    pressured = memory_low || now < hold_until;
+    pressured = !slice && (memory_low || now < hold_until);
 #endif
-    if (dp->demand_samples >= 4 && !pressured && dec->frame_thread_target > 1 &&
+    if (dp->demand_samples >= 4 && !pressured && *target > 1 &&
         policy.buffered > 0 && dp->buffered_samples * 100.0 >= dp->demand_samples * policy.buffered &&
         dp->waiting_samples * 100.0 <= dp->demand_samples * policy.buffered_max_wait) {
         reason = "consumers buffered";
         if (!dp->buffered_since)
             dp->buffered_since = dp->last_adjustment;
         if (now - dp->buffered_since >= policy.buffered_time) {
-            dec->frame_thread_target--;
+            (*target)--;
             dp->buffered_since = now;
         }
     } else if (pressured || dp->demand_samples >= 4) {
@@ -1012,44 +1017,48 @@ static void adapt_frame_threads(DecoderPriv *dp, uintptr_t outputs)
     }
     if (pressured) {
         reason = "memory pressure";
-        dec->frame_thread_target = 1;
+        *target = 1;
 #ifdef __linux__
     } else if (cpu != CPU_AVAILABLE) {
-        if (dec->frame_thread_target == previous_target)
+        if (*target == previous_target)
             reason = cpu == CPU_THROTTLED ? "CPU quota throttling" : "CPU contention";
         /* Give the stall average time to respond to each reduction. */
-        if (cpu == CPU_THROTTLED && !dp->buffered_since && dec->frame_thread_target > 1 &&
+        if (cpu == CPU_THROTTLED && !dp->buffered_since && *target > 1 &&
             now - last_cpu_shrink >= policy.quota_interval) {
-            dec->frame_thread_target--;
+            (*target)--;
             last_cpu_shrink = now;
         }
 #endif
-    } else if (dp->demand_samples >= 4 && policy.waiting > 0 &&
-               dp->waiting_samples * 100.0 >= dp->demand_samples * policy.waiting) {
-        if (dp->decode_time * 100.0 < (now - dp->last_adjustment) * policy.decode_busy) {
+    } else if (slice || (dp->demand_samples >= 4 && policy.waiting > 0 &&
+                         dp->waiting_samples * 100.0 >= dp->demand_samples * policy.waiting)) {
+        if (!slice && dp->decode_time * 100.0 < (now - dp->last_adjustment) * policy.decode_busy) {
             reason = "low decoder time";
-        } else if (dec->frame_thread_target >= dec->thread_count) {
+        } else if (*target >= dec->thread_count) {
             reason = "thread limit";
         } else if (now - last_growth < policy.interval) {
             reason = "growth cooldown";
         } else {
-            reason = "consumer waiting";
-            dec->frame_thread_target++;
+            reason = slice ? "CPU available" : "consumer waiting";
+            (*target)++;
             last_growth = now;
         }
     }
     ff_mutex_unlock(&lock);
 
-    if (reason && (previous_target != dec->frame_thread_target ||
+    if (reason && (previous_target != *target ||
                    !dp->last_thread_reason || strcmp(dp->last_thread_reason, reason))) {
-        av_log(dp, AV_LOG_DEBUG, "Adaptive frame threads: target %d -> %d (limit %d), %s, "
-               "waiting %u/%u, buffered %u/%u, decode %"PRId64"/%"PRId64" us\n",
-               previous_target, dec->frame_thread_target, dec->thread_count, reason,
-               dp->waiting_samples, dp->demand_samples, dp->buffered_samples, dp->demand_samples,
-               dp->decode_time, now - dp->last_adjustment);
+        if (slice)
+            av_log(dp, AV_LOG_DEBUG, "Adaptive slice threads: target %d -> %d (limit %d), %s\n",
+                   previous_target, *target, dec->thread_count, reason);
+        else
+            av_log(dp, AV_LOG_DEBUG, "Adaptive frame threads: target %d -> %d (limit %d), %s, "
+                   "waiting %u/%u, buffered %u/%u, decode %"PRId64"/%"PRId64" us\n",
+                   previous_target, *target, dec->thread_count, reason,
+                   dp->waiting_samples, dp->demand_samples, dp->buffered_samples, dp->demand_samples,
+                   dp->decode_time, now - dp->last_adjustment);
         dp->last_thread_reason = reason;
     }
-    if (!pressured && dp->demand_samples < 4)
+    if (!slice && !pressured && dp->demand_samples < 4)
         return;
     dp->demand_samples = dp->waiting_samples = dp->buffered_samples = 0;
     dp->decode_time = 0;
@@ -1174,8 +1183,8 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
 
         dp->dec.frames_decoded++;
 
-        if (dec->frame_thread_target && pkt && outputs_mask)
-            adapt_frame_threads(dp, outputs_mask);
+        if ((dec->frame_thread_target || dec->slice_thread_target) && pkt && outputs_mask)
+            adapt_decoder_threads(dp, outputs_mask);
 
         while (outputs_mask) {
             AVFrame *to_send = frame;
@@ -1995,6 +2004,14 @@ static int dec_open(DecoderPriv *dp, AVDictionary **dec_opts,
     if (dp->dec_ctx->frame_thread_target)
         av_log(dp, AV_LOG_DEBUG, "Adaptive frame threads: initial target %d (limit %d)\n",
                dp->dec_ctx->frame_thread_target, dp->dec_ctx->thread_count);
+
+    if (adaptive_slice_threads && policy.cpu_psi > 0 && codec->type == AVMEDIA_TYPE_VIDEO &&
+        dp->hwaccel_id == HWACCEL_NONE && (dp->dec_ctx->active_thread_type & FF_THREAD_SLICE) &&
+        (codec->capabilities & AV_CODEC_CAP_SLICE_THREAD_LIMIT)) {
+        dp->dec_ctx->slice_thread_target = dp->dec_ctx->thread_count;
+        av_log(dp, AV_LOG_DEBUG, "Adaptive slice threads: initial target %d (limit %d)\n",
+               dp->dec_ctx->slice_thread_target, dp->dec_ctx->thread_count);
+    }
 
     if (dp->dec_ctx->hw_device_ctx) {
         // Update decoder extra_hw_frames option to account for the

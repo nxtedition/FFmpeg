@@ -1204,6 +1204,7 @@ const FFCodec ff_h264_decoder = {
     FF_CODEC_DECODE_CB(h264_decode_frame),
     .p.capabilities        = AV_CODEC_CAP_DR1 |
                              AV_CODEC_CAP_DELAY | AV_CODEC_CAP_SLICE_THREADS |
+                             AV_CODEC_CAP_SLICE_THREAD_LIMIT |
                              AV_CODEC_CAP_FRAME_THREADS,
     .hw_configs            = (const AVCodecHWConfigInternal *const []) {
 #if CONFIG_H264_DXVA2_HWACCEL

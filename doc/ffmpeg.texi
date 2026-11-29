@@ -1461,6 +1461,18 @@ Changes take effect after buffered frames are returned in order. Codec
 reference pictures, frames held downstream and hardware surface pools have
 their own lifetimes.
 
+@item -adaptive_slice_threads (@emph{global})
+Adapt the number of simultaneous slice jobs in a software video decoder.
+Enable slice threading on the input with @option{-thread_type slice} when the
+decoder would normally select frame threading. Start at the input's
+@option{-threads} ceiling. Under CPU contention hold the current limit. Under
+sustained CPU pressure with quota throttling, retire one slot per
+@option{quota_interval}. After pressure clears, restore one slot per
+@option{interval}. CPU thresholds are shared with adaptive frame threading.
+Slice adaptation uses CPU signals only. Idle slice workers stay asleep in
+their existing pool. The default is off. Supported decoders are H.264,
+HEVC, VP9, ProRes, DNxHD and FFV1.
+
 @item -adaptive_thread_options @var{key=value:key=value} (@emph{global})
 Tune the adaptive decoder policy. Percentages range from 0 to 100. Setting
 a pressure threshold to zero disables that signal. Duration values accept

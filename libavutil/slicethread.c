@@ -203,13 +203,15 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
     return nb_threads;
 }
 
-int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_main)
+int avpriv_slicethread_execute_with_limit(AVSliceThread *ctx, int nb_jobs, int execute_main, int limit)
 {
     int nb_workers, i, is_last = 0, ret = 0;
 
     av_assert0(nb_jobs > 0);
     ctx->nb_jobs           = nb_jobs;
     ctx->nb_active_threads = FFMIN(nb_jobs, ctx->nb_threads);
+    if (limit > 0)
+        ctx->nb_active_threads = FFMIN(ctx->nb_active_threads, limit);
     atomic_store_explicit(&ctx->error, 0, memory_order_relaxed);
     atomic_store_explicit(&ctx->first_job, 0, memory_order_relaxed);
     atomic_store_explicit(&ctx->current_job, ctx->nb_active_threads, memory_order_relaxed);
@@ -242,6 +244,11 @@ int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_mai
         ret = atomic_load_explicit(&ctx->error, memory_order_relaxed);
 
     return ret;
+}
+
+int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_main)
+{
+    return avpriv_slicethread_execute_with_limit(ctx, nb_jobs, execute_main, 0);
 }
 
 av_cold void avpriv_slicethread_free(AVSliceThread **pctx)
@@ -332,6 +339,11 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
 {
     *pctx = NULL;
     return AVERROR(ENOSYS);
+}
+
+int avpriv_slicethread_execute_with_limit(AVSliceThread *ctx, int nb_jobs, int execute_main, int limit)
+{
+    av_assert0(0);
 }
 
 int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_main)

@@ -738,6 +738,7 @@ const FFCodec ff_dnxhd_decoder = {
     .close          = dnxhd_decode_close,
     FF_CODEC_DECODE_CB(dnxhd_decode_frame),
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS |
-                      AV_CODEC_CAP_SLICE_THREADS,
+                      AV_CODEC_CAP_SLICE_THREADS |
+                      AV_CODEC_CAP_SLICE_THREAD_LIMIT,
     .p.profiles     = NULL_IF_CONFIG_SMALL(ff_dnxhd_profiles),
 };
