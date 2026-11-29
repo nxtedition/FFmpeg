@@ -388,6 +388,10 @@ int sch_demux_send(Scheduler *sch, unsigned demux_idx, struct AVPacket *pkt,
  */
 int sch_dec_receive(Scheduler *sch, unsigned dec_idx, struct AVPacket *pkt);
 
+/** Return 1 if any consumer waits for the output, -1 if all live consumers
+ * already have data from it, or 0 otherwise. */
+int sch_dec_output_demand(Scheduler *sch, unsigned dec_idx, unsigned out_idx);
+
 /**
  * Called by decoder tasks to send a decoded frame downstream.
  *

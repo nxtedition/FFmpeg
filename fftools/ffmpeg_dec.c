@@ -17,6 +17,14 @@
  */
 
 #include <stdbit.h>
+#include <inttypes.h>
+#include <stdio.h>
+#ifdef __linux__
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "libavutil/thread.h"
 
 #include "libavutil/avassert.h"
 #include "libavutil/avstring.h"
@@ -40,6 +48,9 @@ typedef struct DecoderPriv {
     Decoder             dec;
 
     AVCodecContext     *dec_ctx;
+    unsigned            demand_samples, waiting_samples, buffered_samples;
+    int64_t             last_adjustment, decode_time, buffered_since;
+    const char         *last_thread_reason;
 
     AVFrame            *frame;
     AVFrame            *frame_tmp_ref;
@@ -400,7 +411,7 @@ static int hwaccel_format_matches(const DecoderPriv *dp, enum AVPixelFormat fmt)
 }
 
 static int video_frame_process(DecoderPriv *dp, AVFrame *frame,
-                               unsigned *outputs_mask)
+                               uintptr_t *outputs_mask)
 {
     // Frames queued before decoder reinitialization can still be hardware frames.
     if (frame->hw_frames_ctx && hwaccel_format_matches(dp, frame->format)) {
@@ -705,10 +716,360 @@ static int transcode_subtitles(DecoderPriv *dp, const AVPacket *pkt,
     return process_subtitle(dp, frame);
 }
 
+typedef struct ThreadPolicy {
+    const AVClass *class;
+    double cpu_psi, quota_stall, memory_psi, memory_headroom;
+    double waiting, decode_busy, buffered, buffered_max_wait;
+    int64_t memory_headroom_bytes, interval, buffered_time, quota_interval, memory_hold;
+} ThreadPolicy;
+
+#define OFFSET(field) offsetof(ThreadPolicy, field)
+static const AVOption policy_options[] = {
+    { "cpu_psi", "full CPU stall threshold (percent, zero disables CPU adaptation)",
+      OFFSET(cpu_psi), AV_OPT_TYPE_DOUBLE, { .dbl = 15 }, 0, 100 },
+    { "quota_stall", "minimum throttled runqueue time per sample (percent, zero holds under pressure)",
+      OFFSET(quota_stall), AV_OPT_TYPE_DOUBLE, { .dbl = 10 }, 0, 100 },
+    { "memory_psi", "full memory stall threshold (percent, zero disables)",
+      OFFSET(memory_psi), AV_OPT_TYPE_DOUBLE, { .dbl = 1 }, 0, 100 },
+    { "memory_headroom", "minimum available working-set headroom (percent, zero disables)",
+      OFFSET(memory_headroom), AV_OPT_TYPE_DOUBLE, { .dbl = 10 }, 0, 100 },
+    { "waiting", "waiting consumer samples required for frame growth (percent, zero disables)",
+      OFFSET(waiting), AV_OPT_TYPE_DOUBLE, { .dbl = 50 }, 0, 100 },
+    { "decode_busy", "minimum decoder time for frame growth (percent, zero disables this check)",
+      OFFSET(decode_busy), AV_OPT_TYPE_DOUBLE, { .dbl = 25 }, 0, 100 },
+    { "buffered", "buffered samples required to retire a frame worker (percent, zero disables)",
+      OFFSET(buffered), AV_OPT_TYPE_DOUBLE, { .dbl = 75 }, 0, 100 },
+    { "buffered_max_wait", "maximum waiting samples for buffered retirement (percent)",
+      OFFSET(buffered_max_wait), AV_OPT_TYPE_DOUBLE, { .dbl = 12.5 }, 0, 100 },
+    { "memory_headroom_bytes", "maximum required headroom in bytes (zero disables headroom checks)",
+      OFFSET(memory_headroom_bytes), AV_OPT_TYPE_INT64, { .i64 = 128 << 20 }, 0, INT64_MAX },
+    { "interval", "minimum sampling and growth interval",
+      OFFSET(interval), AV_OPT_TYPE_DURATION, { .i64 = 250000 }, 1000, INT64_MAX / 2 },
+    { "buffered_time", "minimum sustained buffering per frame worker retired",
+      OFFSET(buffered_time), AV_OPT_TYPE_DURATION, { .i64 = 1000000 }, 0, INT64_MAX / 2 },
+    { "quota_interval", "minimum interval between quota-driven reductions",
+      OFFSET(quota_interval), AV_OPT_TYPE_DURATION, { .i64 = 3000000 }, 0, INT64_MAX / 2 },
+    { "memory_hold", "hold after a low-memory sample",
+      OFFSET(memory_hold), AV_OPT_TYPE_DURATION, { .i64 = 1000000 }, 0, INT64_MAX / 2 },
+    { NULL }
+};
+#undef OFFSET
+
+static const AVClass policy_class = {
+    .class_name = "adaptive decoder thread policy",
+    .item_name  = av_default_item_name,
+    .option     = policy_options,
+    .version    = LIBAVUTIL_VERSION_INT,
+};
+static ThreadPolicy policy = { .class = &policy_class };
+
+void dec_thread_policy_init(void)
+{
+    av_opt_set_defaults(&policy);
+}
+
+int opt_adaptive_thread_options(void *optctx, const char *opt, const char *arg)
+{
+    int ret = av_opt_set_from_string(&policy, arg, NULL, "=", ":");
+    if (ret < 0)
+        av_log(NULL, AV_LOG_ERROR, "Invalid -%s setting: %s\n", opt, arg);
+    return ret < 0 ? ret : 0;
+}
+
+enum CPUState { CPU_AVAILABLE, CPU_CONTENDED, CPU_THROTTLED };
+
+#ifdef __linux__
+static uint64_t cgroup_memory_value(const char *dir, const char *name)
+{
+    char path[4096];
+    uint64_t value;
+    FILE *f;
+
+    if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= sizeof(path) ||
+        !(f = fopen(path, "r")))
+        return UINT64_MAX;
+    if (fscanf(f, "%"SCNu64, &value) != 1)
+        value = UINT64_MAX;
+    fclose(f);
+    return value;
+}
+
+/* Page cache is charged to the group and fills it once the inputs exceed the
+ * limit. The kernel reclaims inactive file pages before they limit the group. */
+static uint64_t cgroup_inactive_file(const char *dir, int v1)
+{
+    const char *key = v1 ? "total_inactive_file" : "inactive_file";
+    char path[4096], name[64];
+    uint64_t value = 0;
+    FILE *f;
+
+    if (snprintf(path, sizeof(path), "%s/memory.stat", dir) >= sizeof(path) ||
+        !(f = fopen(path, "r")))
+        return 0;
+    while (fscanf(f, "%63s %"SCNu64, name, &value) == 2 && strcmp(name, key))
+        value = 0;
+    fclose(f);
+    return value;
+}
+
+/* Reclaiming clean page cache stalls the reading thread, which PSI counts as
+ * "some". Only stalls of every non-idle task in the group count as pressure. */
+static double full_stall_avg10(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    char line[256];
+    double avg = 0;
+    if (f) {
+        while (fgets(line, sizeof(line), f))
+            if (sscanf(line, "full avg10=%lf", &avg) == 1)
+                break;
+        fclose(f);
+    }
+    return avg;
+}
+
+/* cpu.stat.local accounts for this group's runnable tasks even when a parent
+ * enforces the quota. Older kernels only expose the group's own quota. */
+static int quota_throttled(const char *group, int64_t now)
+{
+    static struct stat previous_file;
+    static uint64_t previous;
+    static int64_t sampled;
+    static const char *const names[] = { "cpu.stat.local", "cpu.stat" };
+    char path[4096], key[64];
+    for (int i = 0; i < FF_ARRAY_ELEMS(names); i++) {
+        struct stat st;
+        uint64_t value;
+        FILE *f;
+        if (snprintf(path, sizeof(path), "/sys/fs/cgroup%s/%s", group, names[i]) >= sizeof(path) ||
+            !(f = fopen(path, "r")))
+            continue;
+        while (fscanf(f, "%63s %"SCNu64, key, &value) == 2) {
+            if (!strcmp(key, "throttled_usec") && !fstat(fileno(f), &st)) {
+                int hit = sampled && now > sampled && st.st_dev == previous_file.st_dev &&
+                          st.st_ino == previous_file.st_ino && value > previous &&
+                          100.0 * (value - previous) >= policy.quota_stall * (now - sampled);
+                previous_file = st;
+                previous = value;
+                sampled = now;
+                fclose(f);
+                return hit;
+            }
+        }
+        fclose(f);
+    }
+    sampled = 0;
+    return 0;
+}
+
+static int low_headroom(uint64_t available, uint64_t total, double byte_limit)
+{
+    return policy.memory_headroom > 0 && byte_limit > 0 && total &&
+           available <= FFMIN(total * (policy.memory_headroom / 100), byte_limit);
+}
+
+static int sample_linux_pressure(enum CPUState *cpu, int memory, int64_t now)
+{
+    const char *root = "/sys/fs/cgroup";
+    char dir[4096], membership[4096] = "", line[4096], path[4096];
+    int v1 = 0;
+    FILE *f;
+
+    *cpu = CPU_AVAILABLE;
+    if (!memory && !policy.cpu_psi)
+        return 0;
+    f = fopen("/proc/self/cgroup", "r");
+    if (f) {
+        while (fgets(line, sizeof(line), f)) {
+            char *controllers = strchr(line, ':'), *group;
+            if (!controllers || !(group = strchr(++controllers, ':')) || group[1] != '/')
+                continue;
+            *group++ = 0;
+            group[strcspn(group, "\n")] = 0;
+            if (!*controllers) {
+                /* CPU full is meaningful per cgroup, where all runnable
+                 * tasks can lose CPU time to a quota or to other work. */
+                const char *unified = strstr(group, "/../") || !strcmp(group, "/..") ? "" : group;
+                if (policy.cpu_psi > 0) {
+                    int throttled = policy.quota_stall > 0 && quota_throttled(unified, now);
+                    if (snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cpu.pressure", unified) < sizeof(path) &&
+                        full_stall_avg10(path) >= policy.cpu_psi)
+                        *cpu = throttled ? CPU_THROTTLED : CPU_CONTENDED;
+                }
+                if (v1)
+                    continue;
+            } else {
+                if (!av_match_name("memory", controllers))
+                    continue;
+                v1 = 1;
+                root = "/sys/fs/cgroup/memory";
+            }
+            av_strlcpy(membership, group, sizeof(membership));
+        }
+        fclose(f);
+    }
+    if (!memory)
+        return 0;
+    if (snprintf(dir, sizeof(dir), "%s%s", root, membership) >= sizeof(dir) ||
+        strstr(membership, "/../") || !strcmp(membership, "/.."))
+        av_strlcpy(dir, root, sizeof(dir));
+
+    /* A parent can constrain an otherwise unlimited leaf. The mount root
+     * also covers container namespaces which hide the host-side parents. */
+    for (;;) {
+        uint64_t used = cgroup_memory_value(dir, v1 ? "memory.usage_in_bytes" : "memory.current");
+        if (used != UINT64_MAX) {
+            uint64_t limit = cgroup_memory_value(dir, v1 ? "memory.limit_in_bytes" : "memory.max");
+            used -= FFMIN(used, cgroup_inactive_file(dir, v1));
+            if (!v1) {
+                uint64_t high = cgroup_memory_value(dir, "memory.high");
+                limit = FFMIN(limit, high);
+                if (policy.memory_psi > 0 && snprintf(path, sizeof(path), "%s/memory.pressure", dir) < sizeof(path) &&
+                    full_stall_avg10(path) >= policy.memory_psi)
+                    return 1;
+            }
+            if (limit != UINT64_MAX &&
+                low_headroom(limit - FFMIN(limit, used), limit, policy.memory_headroom_bytes))
+                return 1;
+        }
+        if (strlen(dir) <= strlen(root))
+            break;
+        *strrchr(dir, '/') = 0;
+    }
+    f = fopen("/proc/meminfo", "r");
+    if (f) {
+        uint64_t avail = UINT64_MAX, total = 0;
+        while (fgets(line, sizeof(line), f) && (avail == UINT64_MAX || !total)) {
+            if (!strncmp(line, "MemTotal:", 9))
+                total = strtoull(line + 9, NULL, 10);
+            if (!strncmp(line, "MemAvailable:", 13))
+                avail = strtoull(line + 13, NULL, 10);
+        }
+        fclose(f);
+        if (avail != UINT64_MAX && low_headroom(avail, total, policy.memory_headroom_bytes / 1024.0))
+            return 1;
+    }
+    return policy.memory_psi > 0 && full_stall_avg10("/proc/pressure/memory") >= policy.memory_psi;
+}
+#endif
+
+static void adapt_decoder_threads(DecoderPriv *dp, uintptr_t outputs)
+{
+    static AVMutex lock = AV_MUTEX_INITIALIZER;
+    static int64_t last_growth;
+#ifdef __linux__
+    static int64_t sampled, hold_until, last_cpu_shrink;
+    static enum CPUState cpu;
+    static int memory_low;
+#endif
+    int pressured = 0, demand = -1;
+    const char *reason = NULL;
+    AVCodecContext *dec = dp->dec_ctx;
+    int slice = dec->slice_thread_target > 0;
+    int *target = slice ? &dec->slice_thread_target : &dec->frame_thread_target;
+    int previous_target = *target;
+    int64_t now = av_gettime_relative();
+
+    if (!slice) {
+        while (outputs) {
+            int out_demand = sch_dec_output_demand(dp->sch, dp->sch_idx, stdc_trailing_zeros(outputs));
+            demand = FFMAX(demand, out_demand);
+            if (demand > 0)
+                break;
+            outputs &= outputs - 1;
+        }
+        dp->demand_samples++;
+        dp->waiting_samples  += demand > 0;
+        dp->buffered_samples += demand < 0;
+    }
+    if (!dp->last_adjustment)
+        dp->last_adjustment = now;
+    if (now - dp->last_adjustment < policy.interval)
+        return;
+    if (dp->demand_samples >= 4)
+        reason = "steady demand";
+    /* Only one decoder probes a wider pipeline per interval, so all inputs
+     * cannot allocate against the same headroom sample. */
+    ff_mutex_lock(&lock);
+#ifdef __linux__
+    if (now - sampled >= policy.interval) {
+        sampled = now;
+        memory_low = sample_linux_pressure(&cpu, adaptive_frame_threads &&
+                                           (policy.memory_psi > 0 ||
+                                            (policy.memory_headroom > 0 && policy.memory_headroom_bytes)), now);
+        if (memory_low)
+            hold_until = now + policy.memory_hold;
+    }
+    pressured = !slice && (memory_low || now < hold_until);
+#endif
+    if (dp->demand_samples >= 4 && !pressured && *target > 1 &&
+        policy.buffered > 0 && dp->buffered_samples * 100.0 >= dp->demand_samples * policy.buffered &&
+        dp->waiting_samples * 100.0 <= dp->demand_samples * policy.buffered_max_wait) {
+        reason = "consumers buffered";
+        if (!dp->buffered_since)
+            dp->buffered_since = dp->last_adjustment;
+        if (now - dp->buffered_since >= policy.buffered_time) {
+            (*target)--;
+            dp->buffered_since = now;
+        }
+    } else if (pressured || dp->demand_samples >= 4) {
+        dp->buffered_since = 0;
+    }
+    if (pressured) {
+        reason = "memory pressure";
+        *target = 1;
+#ifdef __linux__
+    } else if (cpu != CPU_AVAILABLE) {
+        if (*target == previous_target)
+            reason = cpu == CPU_THROTTLED ? "CPU quota throttling" : "CPU contention";
+        /* Give the stall average time to respond to each reduction. */
+        if (cpu == CPU_THROTTLED && !dp->buffered_since && *target > 1 &&
+            now - last_cpu_shrink >= policy.quota_interval) {
+            (*target)--;
+            last_cpu_shrink = now;
+        }
+#endif
+    } else if (slice || (dp->demand_samples >= 4 && policy.waiting > 0 &&
+                         dp->waiting_samples * 100.0 >= dp->demand_samples * policy.waiting)) {
+        if (!slice && dp->decode_time * 100.0 < (now - dp->last_adjustment) * policy.decode_busy) {
+            reason = "low decoder time";
+        } else if (*target >= dec->thread_count) {
+            reason = "thread limit";
+        } else if (now - last_growth < policy.interval) {
+            reason = "growth cooldown";
+        } else {
+            reason = slice ? "CPU available" : "consumer waiting";
+            (*target)++;
+            last_growth = now;
+        }
+    }
+    ff_mutex_unlock(&lock);
+
+    if (reason && (previous_target != *target ||
+                   !dp->last_thread_reason || strcmp(dp->last_thread_reason, reason))) {
+        if (slice)
+            av_log(dp, AV_LOG_DEBUG, "Adaptive slice threads: target %d -> %d (limit %d), %s\n",
+                   previous_target, *target, dec->thread_count, reason);
+        else
+            av_log(dp, AV_LOG_DEBUG, "Adaptive frame threads: target %d -> %d (limit %d), %s, "
+                   "waiting %u/%u, buffered %u/%u, decode %"PRId64"/%"PRId64" us\n",
+                   previous_target, *target, dec->thread_count, reason,
+                   dp->waiting_samples, dp->demand_samples, dp->buffered_samples, dp->demand_samples,
+                   dp->decode_time, now - dp->last_adjustment);
+        dp->last_thread_reason = reason;
+    }
+    if (!slice && !pressured && dp->demand_samples < 4)
+        return;
+    dp->demand_samples = dp->waiting_samples = dp->buffered_samples = 0;
+    dp->decode_time = 0;
+    dp->last_adjustment = now;
+}
+
 static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
 {
     AVCodecContext *dec = dp->dec_ctx;
     const char *type_desc = av_get_media_type_string(dec->codec_type);
+    int64_t begin;
     int ret;
 
     if (dec->codec_type == AVMEDIA_TYPE_SUBTITLE)
@@ -732,7 +1093,10 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
         fd->wallclock[LATENCY_PROBE_DEC_PRE] = av_gettime_relative();
     }
 
+    begin = dec->frame_thread_target ? av_gettime_relative() : 0;
     ret = avcodec_send_packet(dec, pkt);
+    if (begin)
+        dp->decode_time += av_gettime_relative() - begin;
     if (ret < 0 && !(ret == AVERROR_EOF && !pkt)) {
         // In particular, we don't expect AVERROR(EAGAIN), because we read all
         // decoded frames with avcodec_receive_frame() until done.
@@ -754,7 +1118,7 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
 
     while (1) {
         FrameData *fd;
-        unsigned outputs_mask = 1;
+        uintptr_t outputs_mask = 1;
         unsigned flags = 0;
         if (!dp->dec.frames_decoded)
             flags |= AV_CODEC_RECEIVE_FRAME_FLAG_SYNCHRONOUS;
@@ -762,7 +1126,10 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
         av_frame_unref(frame);
 
         update_benchmark(NULL);
+        begin = dec->frame_thread_target ? av_gettime_relative() : 0;
         ret = avcodec_receive_frame_flags(dec, frame, flags);
+        if (begin)
+            dp->decode_time += av_gettime_relative() - begin;
         update_benchmark("decode_%s %s", type_desc, dp->parent_name);
 
         if (ret == AVERROR(EAGAIN)) {
@@ -816,13 +1183,15 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
 
         dp->dec.frames_decoded++;
 
-        for (int i = 0; i < stdc_count_ones(outputs_mask); i++) {
+        if ((dec->frame_thread_target || dec->slice_thread_target) && pkt && outputs_mask)
+            adapt_decoder_threads(dp, outputs_mask);
+
+        while (outputs_mask) {
             AVFrame *to_send = frame;
             int pos;
 
-            av_assert0(outputs_mask);
             pos = stdc_trailing_zeros(outputs_mask);
-            outputs_mask &= ~(1U << pos);
+            outputs_mask &= outputs_mask - 1;
 
             // this is not the last output and sch_dec_send() consumes the frame
             // given to it, so make a temporary reference
@@ -1622,10 +1991,26 @@ static int dec_open(DecoderPriv *dp, AVDictionary **dec_opts,
     dp->apply_cropping          = dp->dec_ctx->apply_cropping;
     dp->dec_ctx->apply_cropping = 0;
 
+    if (adaptive_frame_threads && codec->type == AVMEDIA_TYPE_VIDEO &&
+        dp->hwaccel_id == HWACCEL_NONE)
+        dp->dec_ctx->frame_thread_target = 1;
     if ((ret = avcodec_open2(dp->dec_ctx, codec, NULL)) < 0) {
         av_log(dp, AV_LOG_ERROR, "Error while opening decoder: %s\n",
                av_err2str(ret));
         return ret;
+    }
+    if (!(dp->dec_ctx->active_thread_type & FF_THREAD_FRAME))
+        dp->dec_ctx->frame_thread_target = 0;
+    if (dp->dec_ctx->frame_thread_target)
+        av_log(dp, AV_LOG_DEBUG, "Adaptive frame threads: initial target %d (limit %d)\n",
+               dp->dec_ctx->frame_thread_target, dp->dec_ctx->thread_count);
+
+    if (adaptive_slice_threads && policy.cpu_psi > 0 && codec->type == AVMEDIA_TYPE_VIDEO &&
+        dp->hwaccel_id == HWACCEL_NONE && (dp->dec_ctx->active_thread_type & FF_THREAD_SLICE) &&
+        (codec->capabilities & AV_CODEC_CAP_SLICE_THREAD_LIMIT)) {
+        dp->dec_ctx->slice_thread_target = dp->dec_ctx->thread_count;
+        av_log(dp, AV_LOG_DEBUG, "Adaptive slice threads: initial target %d (limit %d)\n",
+               dp->dec_ctx->slice_thread_target, dp->dec_ctx->thread_count);
     }
 
     if (dp->dec_ctx->hw_device_ctx) {

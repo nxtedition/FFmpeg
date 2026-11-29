@@ -1442,6 +1442,87 @@ gets dropped instead of leading to filtergraph reinitialization, as that would l
 of filter state. Generally useful to avoid corrupted yet decodable packets in live streaming
 inputs. Default is false.
 
+@item -adaptive_frame_threads (@emph{global})
+Start software video frame decoders with one worker thread. Grow
+towards the input's @option{-threads} limit when the next stage repeatedly
+waits for frames. When consumers consistently have frames queued from this
+decoder and rarely wait for it, retire one worker at a time. On Linux, low
+memory headroom or memory stalls that block every running task reduce the
+target directly to one.
+The CLI checks host memory and the memory controller on standard cgroup v1 or
+v2 mounts. When all runnable tasks in the decoder's cgroup are waiting for CPU
+for at least 15% of a 10-second average, pause growth. If the cgroup also
+accumulates quota throttling, retire at most one worker per process every
+three seconds. These CPU signals require cgroup v2. Use @option{-loglevel debug} to see each decoder's target,
+the reason for a change or hold, and the sampled consumer demand.
+Off by default.
+
+Changes take effect after buffered frames are returned in order. Codec
+reference pictures, frames held downstream and hardware surface pools have
+their own lifetimes.
+
+@item -adaptive_slice_threads (@emph{global})
+Adapt the number of simultaneous slice jobs in a software video decoder.
+Enable slice threading on the input with @option{-thread_type slice} when the
+decoder would normally select frame threading. Start at the input's
+@option{-threads} ceiling. Under CPU contention hold the current limit. Under
+sustained CPU pressure with quota throttling, retire one slot per
+@option{quota_interval}. After pressure clears, restore one slot per
+@option{interval}. CPU thresholds are shared with adaptive frame threading.
+Slice adaptation uses CPU signals only. Idle slice workers stay asleep in
+their existing pool. The default is off. Supported decoders are H.264,
+HEVC, VP9, ProRes, DNxHD and FFV1.
+
+@item -adaptive_thread_options @var{key=value:key=value} (@emph{global})
+Tune the adaptive decoder policy. Percentages range from 0 to 100. Setting
+a pressure threshold to zero disables that signal. Duration values accept
+units such as @code{ms} and @code{s}.
+
+@table @option
+@item cpu_psi
+Full CPU pressure stall percentage (10-second average) at which growth pauses.
+Default 15. Zero disables CPU-pressure adaptation.
+@item quota_stall
+Minimum increase in cgroup throttled runqueue time as a percentage of elapsed
+sample time to retire a worker under CPU pressure. Default 10. At zero, CPU
+pressure can hold the target but cannot lower it. Where available,
+@code{cpu.stat.local} includes throttling inherited from parent quotas.
+The fallback @code{cpu.stat} measures the cgroup's own quota.
+@item memory_psi
+Full memory pressure stall percentage (10-second average) that reduces the
+frame target to one. Default 1.
+@item memory_headroom
+@itemx memory_headroom_bytes
+Minimum available memory as the smaller of a percentage of the limit (default
+10) and an absolute number of bytes (default 134217728). Setting either to
+zero disables the headroom check. Memory PSI is independent.
+@item waiting
+Minimum percentage of waiting consumer samples for frame growth. Default 50.
+Zero disables demand-driven growth.
+@item decode_busy
+Minimum percentage of the sample interval spent in decoder calls for frame
+growth. Default 25. Zero removes this requirement.
+@item buffered
+@itemx buffered_max_wait
+Retire a frame worker when at least @option{buffered} percent of samples
+have buffered consumers (default 75) and at most @option{buffered_max_wait}
+percent are waiting (default 12.5). Set @option{buffered} to zero to disable.
+@item interval
+Minimum sampling interval and time between growth steps. Default 250ms.
+Minimum 1ms.
+@item buffered_time
+Minimum duration of sustained buffering per retirement. Default 1s.
+@item quota_interval
+Minimum interval between quota-driven retirements. Default 3s.
+@item memory_hold
+Hold after a low-memory sample. Default 1s. Zero releases the hold on the
+first healthy sample.
+@end table
+
+For example, @code{-adaptive_thread_options memory_psi=0:memory_headroom=0}
+disables both memory signals. @code{-adaptive_thread_options cpu_psi=0}
+disables CPU backoff while preserving demand and memory adaptation.
+
 @item -filter_threads @var{nb_threads} (@emph{global})
 Defines how many threads are used to process a filter pipeline. Each pipeline
 will produce a thread pool with this many threads available for parallel processing.

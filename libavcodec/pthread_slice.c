@@ -93,7 +93,8 @@ static int thread_execute(AVCodecContext *avctx, action_func* func, void *arg, i
     c->func = func;
     c->rets = ret;
 
-    avpriv_slicethread_execute2(c->thread, job_count, !!c->mainfunc  );
+    avpriv_slicethread_execute_with_limit(c->thread, job_count, !!c->mainfunc,
+        avctx->codec->capabilities & AV_CODEC_CAP_SLICE_THREAD_LIMIT ? avctx->slice_thread_target : 0);
     return 0;
 }
 

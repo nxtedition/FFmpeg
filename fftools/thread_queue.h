@@ -81,6 +81,7 @@ void tq_choke(ThreadQueue *tq, int choked);
  * @param data the data item will be written here on success using the
  *             callback provided to tq_alloc()
  * @param flags combination of THREAD_QUEUE_FLAG_*
+ * @param wanted stream the caller needs when blocked, or -1 when unspecified
  *
  * @return
  * - 0 a data item was successfully read; *stream_idx contains a non-negative
@@ -89,7 +90,10 @@ void tq_choke(ThreadQueue *tq, int choked);
  *   side has marked the given stream as finished. This will happen at most once
  *   for each stream. When *stream_idx is -1, all streams are done.
  */
-int tq_receive(ThreadQueue *tq, int *stream_idx, void *data, int flags);
+int tq_receive(ThreadQueue *tq, int *stream_idx, void *data, int flags, int wanted);
+
+/** Return 1 if the reader waits for this stream, -1 if it has queued data, or 0 otherwise. */
+int tq_stream_demand(ThreadQueue *tq, unsigned stream_idx);
 
 /**
  * Mark the given stream finished from the receiving side.
