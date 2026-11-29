@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <stdatomic.h>
 #include <stdbit.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -65,7 +66,7 @@ typedef struct DecoderPriv {
     int                 flags;
     int                 apply_cropping;
 
-    enum AVPixelFormat  hwaccel_pix_fmt;
+    atomic_int          hwaccel_negotiated;
     enum HWAccelID      hwaccel_id;
     enum AVHWDeviceType hwaccel_device_type;
     enum AVPixelFormat  hwaccel_output_format;
@@ -197,7 +198,8 @@ static int dec_alloc(DecoderPriv **pdec, Scheduler *sch, int send_end_ts)
     dp->last_filter_in_rescale_delta = AV_NOPTS_VALUE;
     dp->last_frame_pts               = AV_NOPTS_VALUE;
     dp->last_frame_tb                = (AVRational){ 1, 1 };
-    dp->hwaccel_pix_fmt              = AV_PIX_FMT_NONE;
+
+    atomic_init(&dp->hwaccel_negotiated, 0);
 
     ret = sch_add_dec(sch, decoder_thread, dp, send_end_ts);
     if (ret < 0)
@@ -395,10 +397,30 @@ fail:
     return err;
 }
 
+static int hwaccel_format_matches(const DecoderPriv *dp, enum AVPixelFormat fmt)
+{
+    const AVCodec *codec = dp->dec_ctx->codec;
+
+    if (dp->hwaccel_id != HWACCEL_GENERIC && dp->hwaccel_id != HWACCEL_AUTO)
+        return 0;
+
+    for (int i = 0;; i++) {
+        const AVCodecHWConfig *config = avcodec_get_hw_config(codec, i);
+        if (!config)
+            return 0;
+        if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+            config->pix_fmt == fmt)
+            return config->device_type == dp->hwaccel_device_type;
+    }
+}
+
 static int video_frame_process(DecoderPriv *dp, AVFrame *frame,
                                uintptr_t *outputs_mask)
 {
-    if (frame->format == dp->hwaccel_pix_fmt) {
+    // Dedicated decoders may return hardware frames without calling get_format().
+    if (frame->hw_frames_ctx &&
+        atomic_load_explicit(&dp->hwaccel_negotiated, memory_order_relaxed) &&
+        hwaccel_format_matches(dp, frame->format)) {
         int err = hwaccel_retrieve_data(dp->dec_ctx, frame);
         if (err < 0)
             return err;
@@ -1695,25 +1717,11 @@ static enum AVPixelFormat get_format(AVCodecContext *s, const enum AVPixelFormat
 
     for (p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
         const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(*p);
-        const AVCodecHWConfig  *config = NULL;
 
         if (!(desc->flags & AV_PIX_FMT_FLAG_HWACCEL))
             break;
 
-        if (dp->hwaccel_id == HWACCEL_GENERIC ||
-            dp->hwaccel_id == HWACCEL_AUTO) {
-            for (int i = 0;; i++) {
-                config = avcodec_get_hw_config(s->codec, i);
-                if (!config)
-                    break;
-                if (!(config->methods &
-                      AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
-                    continue;
-                if (config->pix_fmt == *p)
-                    break;
-            }
-        }
-        if (config && config->device_type == dp->hwaccel_device_type) {
+        if (hwaccel_format_matches(dp, *p)) {
             hwaccel_pix_fmt = *p;
             /* Stop at the first matching hardware format unless the user
              * explicitly requested a different *hardware* output format
@@ -1729,21 +1737,18 @@ static enum AVPixelFormat get_format(AVCodecContext *s, const enum AVPixelFormat
         }
     }
 
-    /* Keep the previous hardware format when falling back to software: the
-     * decoder can still return frames it decoded in that format before the
-     * reinit. Decoders that never call get_format() leave it unset, so their
-     * hardware frames pass through as before. */
     if (hwaccel_pix_fmt != AV_PIX_FMT_NONE) {
-        dp->hwaccel_pix_fmt = hwaccel_pix_fmt;
+        // Queued hardware frames can outlive this negotiation, including a fallback to software.
+        atomic_store_explicit(&dp->hwaccel_negotiated, 1, memory_order_relaxed);
         if (dp->hwaccel_output_format != AV_PIX_FMT_NONE &&
-            dp->hwaccel_output_format != dp->hwaccel_pix_fmt &&
+            dp->hwaccel_output_format != hwaccel_pix_fmt &&
             (av_pix_fmt_desc_get(dp->hwaccel_output_format)->flags & AV_PIX_FMT_FLAG_HWACCEL))
             av_log(dp, AV_LOG_WARNING,
                    "Requested hwaccel output format '%s' not available, "
                    "falling back to '%s'\n",
                    av_get_pix_fmt_name(dp->hwaccel_output_format),
-                   av_get_pix_fmt_name(dp->hwaccel_pix_fmt));
-        return dp->hwaccel_pix_fmt;
+                   av_get_pix_fmt_name(hwaccel_pix_fmt));
+        return hwaccel_pix_fmt;
     }
 
     return *p;
