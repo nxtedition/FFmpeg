@@ -407,6 +407,9 @@ fate-filter-tpad-add:   CMD = framecrc -lavfi testsrc2=d=1:r=2,tpad=start=1:stop
 fate-filter-tpad-clone: CMD = framecrc -lavfi testsrc2=d=1:r=2,tpad=start=1:stop=2:stop_mode=clone:color=black
 fate-filter-tpad-add-duration: CMD = framecrc -lavfi testsrc2=d=1:r=2,tpad=start_duration=0.5s:stop_duration=1.5s:color=gray
 
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 TPAD FPS) += fate-filter-tpad-start-fps
+fate-filter-tpad-start-fps: CMD = framecrc -lavfi testsrc2=d=1:r=2,tpad=start=1:color=gray,fps=4
+
 FATE_FILTER_VSYNTH_PGMYUV-$(CONFIG_TRANSPOSE_FILTER) += fate-filter-transpose
 fate-filter-transpose: CMD = framecrc -c:v pgmyuv -i $(SRC) -vf transpose
 
