@@ -101,6 +101,10 @@ FATE_VP8-$(call FRAMEMD5, MATROSKA, VP8, SCALE_FILTER) += fate-vp8-size-change
 fate-vp8-size-change: CMD = framemd5 -flags +bitexact -i $(TARGET_SAMPLES)/vp8/frame_size_change.webm -frames:v 30 -sws_flags bitexact+bilinear
 fate-vp8-size-change: REF = $(SRC_PATH)/tests/ref/fate/vp8-size-change
 
+# libvpx is preferred over the native decoder and decodes the alpha channel.
+FATE_VP8-$(call FRAMECRC, MATROSKA, LIBVPX_VP8) += fate-vp8-alpha
+fate-vp8-alpha: CMD = framecrc -flags +bitexact -i $(TARGET_SAMPLES)/vp8_alpha/vp8_video_with_alpha.webm -frames:v 5
+
 FATE_SAMPLES_AVCONV += $(FATE_VP8-yes)
 fate-vp8: $(FATE_VP8-yes)
 
