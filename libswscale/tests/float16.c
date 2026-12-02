@@ -56,6 +56,10 @@ static int test(enum AVPixelFormat src_fmt, enum AVPixelFormat dst_fmt, int mode
 {
     const AVPixFmtDescriptor *sd = av_pix_fmt_desc_get(src_fmt);
     const AVPixFmtDescriptor *dd = av_pix_fmt_desc_get(dst_fmt);
+    const int src_planes = av_pix_fmt_count_planes(src_fmt);
+    const int dst_planes = av_pix_fmt_count_planes(dst_fmt);
+    const int src_components = sd->nb_components / src_planes;
+    const int dst_components = dd->nb_components / dst_planes;
     AVFrame *src = alloc_frame(src_fmt);
     AVFrame *dst = alloc_frame(dst_fmt);
     struct SwsContext *sws = NULL;
@@ -66,9 +70,9 @@ static int test(enum AVPixelFormat src_fmt, enum AVPixelFormat dst_fmt, int mode
         goto end;
     /* Exercise every half-float bit pattern in every plane, with different
      * plane offsets to detect swapped channels. WIDTH also tests row padding. */
-    for (int p = 0; p < sd->nb_components; p++) {
+    for (int p = 0; p < src_planes; p++) {
         for (int y = 0; y < HEIGHT; y++) {
-            for (int x = 0; x < WIDTH; x++) {
+            for (int x = 0; x < WIDTH * src_components; x++) {
                 uint8_t *s = src->data[p] + y * src->linesize[p] + 2 * x;
                 uint16_t h = y * WIDTH + x + p * 103;
                 if (sd->flags & AV_PIX_FMT_FLAG_BE)
@@ -100,7 +104,7 @@ static int test(enum AVPixelFormat src_fmt, enum AVPixelFormat dst_fmt, int mode
             const int h = mode == 0 ? HEIGHT : FFMIN(7, HEIGHT - y);
             const int slice_y = mode == 2 ? HEIGHT - y - h : y;
             const uint8_t *slice[4] = { 0 };
-            for (int p = 0; p < sd->nb_components; p++)
+            for (int p = 0; p < src_planes; p++)
                 slice[p] = src->data[p] + slice_y * src->linesize[p];
             ret = sws_scale(sws, slice, src->linesize, slice_y, h,
                             dst->data, dst->linesize);
@@ -114,9 +118,9 @@ static int test(enum AVPixelFormat src_fmt, enum AVPixelFormat dst_fmt, int mode
         }
     }
 
-    for (int p = 0; p < dd->nb_components; p++) {
+    for (int p = 0; p < dst_planes; p++) {
         for (int y = 0; y < HEIGHT; y++) {
-            for (int x = 0; x < WIDTH; x++) {
+            for (int x = 0; x < WIDTH * dst_components; x++) {
                 const uint8_t *d = dst->data[p] + y * dst->linesize[p] + 4 * x;
                 uint32_t f = dd->flags & AV_PIX_FMT_FLAG_BE ? AV_RB32(d) : AV_RL32(d);
                 uint8_t bytes[4];
@@ -157,6 +161,27 @@ int main(void)
              * and the frame API with one and four threads, respectively. */
             for (int mode = 0; mode < 6; mode++)
                 if (test(inputs[i], outputs[j], mode) < 0)
+                    return 1;
+            printf("\n");
+        }
+    }
+    static const enum AVPixelFormat gray_inputs[] = {
+        AV_PIX_FMT_GRAYF16LE, AV_PIX_FMT_GRAYF16BE,
+        AV_PIX_FMT_YAF16LE, AV_PIX_FMT_YAF16BE,
+    };
+    static const enum AVPixelFormat gray_outputs[] = {
+        AV_PIX_FMT_GRAYF32LE, AV_PIX_FMT_GRAYF32BE,
+        AV_PIX_FMT_YAF32LE, AV_PIX_FMT_YAF32BE,
+    };
+    for (int i = 0; i < FF_ARRAY_ELEMS(gray_inputs); i++) {
+        for (int j = 0; j < FF_ARRAY_ELEMS(gray_outputs); j++) {
+            /* Match grayscale layouts, with or without interleaved alpha. */
+            if (i / 2 != j / 2)
+                continue;
+            printf("%s -> %s:", av_get_pix_fmt_name(gray_inputs[i]),
+                   av_get_pix_fmt_name(gray_outputs[j]));
+            for (int mode = 0; mode < 6; mode++)
+                if (test(gray_inputs[i], gray_outputs[j], mode) < 0)
                     return 1;
             printf("\n");
         }

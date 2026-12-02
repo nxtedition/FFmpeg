@@ -2113,16 +2113,19 @@ static int yvu9ToYv12Wrapper(SwsInternal *c, const uint8_t *const src[],
     return srcSliceH;
 }
 
-/* Keep HDR values intact when promoting planar half-float RGB. */
-static int planar_rgbf16_to_rgbf32_wrapper(SwsInternal *c,
-                                         const uint8_t *const src[],
-                                         const int srcStride[], int srcSliceY,
-                                         int srcSliceH, uint8_t *const dst[],
-                                         const int dstStride[])
+/* Keep HDR values intact when promoting half-float RGB and grayscale. */
+static int float16_to_float32_wrapper(SwsInternal *c,
+                                      const uint8_t *const src[],
+                                      const int srcStride[], int srcSliceY,
+                                      int srcSliceH, uint8_t *const dst[],
+                                      const int dstStride[])
 {
     const int src_be = isBE(c->opts.src_format);
     const int dst_be = isBE(c->opts.dst_format);
-    const int planes = isALPHA(c->opts.dst_format) ? 4 : 3;
+    const int alpha = !!isALPHA(c->opts.dst_format);
+    const int planar_rgb = isPlanarRGB(c->opts.dst_format);
+    const int planes = planar_rgb ? 3 + alpha : 1;
+    const int elements = c->opts.src_w * (planar_rgb ? 1 : 1 + alpha);
 
     for (int p = 0; p < planes; p++) {
         const int fill_alpha = p == 3 && !isALPHA(c->opts.src_format);
@@ -2130,7 +2133,7 @@ static int planar_rgbf16_to_rgbf32_wrapper(SwsInternal *c,
         uint8_t *d = dst[p] + (ptrdiff_t)srcSliceY * dstStride[p];
 
         for (int y = 0; y < srcSliceH; y++) {
-            for (int x = 0; x < c->opts.src_w; x++) {
+            for (int x = 0; x < elements; x++) {
                 uint32_t f = av_float2int(1.0f);
                 if (!fill_alpha) {
                     uint16_t h = src_be ? AV_RB16(s + 2 * x) : AV_RL16(s + 2 * x);
@@ -2682,11 +2685,12 @@ void ff_get_unscaled_swscale(SwsInternal *c)
             c->convert_unscaled = yuv422pToUyvyWrapper;
     }
 
-    /* Planar half-float RGB to single-precision RGB, without an integer
-     * intermediate or range clipping. */
-    if (isPlanarRGB(srcFormat) && isFloat16(srcFormat) &&
-        isPlanarRGB(dstFormat) && isFloat(dstFormat) && !isFloat16(dstFormat))
-        c->convert_unscaled = planar_rgbf16_to_rgbf32_wrapper;
+    /* Promote half-float EXR pixel layouts without an integer intermediate. */
+    if (isFloat16(srcFormat) && isFloat(dstFormat) && !isFloat16(dstFormat) &&
+        ((isPlanarRGB(srcFormat) && isPlanarRGB(dstFormat)) ||
+         (isGray(srcFormat) && isGray(dstFormat) &&
+          isALPHA(srcFormat) == isALPHA(dstFormat))))
+        c->convert_unscaled = float16_to_float32_wrapper;
 
     /* uint Y to float Y */
     if (srcFormat == AV_PIX_FMT_GRAY8 && dstFormat == AV_PIX_FMT_GRAYF32){
