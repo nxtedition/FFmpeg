@@ -296,6 +296,9 @@ fate-exr-rgba-zip16-16x32-flag4: CMD = framecrc -i $(TARGET_SAMPLES)/exr/rgba_zi
 FATE_EXR += fate-exr-ya-scanline-zip-half-12x8
 fate-exr-ya-scanline-zip-half-12x8: CMD = framecrc -i $(TARGET_SAMPLES)/exr/ya_scanline_zip_half_12x8.exr -vf scale -pix_fmt gbrapf32le
 
+FATE_EXR += fate-exr-ya-scanline-zip-half-to-float
+fate-exr-ya-scanline-zip-half-to-float: CMD = framecrc -i $(TARGET_SAMPLES)/exr/ya_scanline_zip_half_12x8.exr -vf scale -pix_fmt yaf32le
+
 FATE_EXR += fate-exr-rgb-tile-half-zip
 fate-exr-rgb-tile-half-zip: CMD = framecrc -i $(TARGET_SAMPLES)/exr/rgb_tile_half_zip.exr -vf scale -pix_fmt gbrpf32le
 

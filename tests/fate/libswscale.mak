@@ -1,3 +1,7 @@
+FATE_LIBSWSCALE += fate-sws-float16
+fate-sws-float16: libswscale/tests/float16$(EXESUF)
+fate-sws-float16: CMD = run libswscale/tests/float16$(EXESUF)
+
 FATE_LIBSWSCALE += fate-sws-range-convert
 fate-sws-range-convert: libswscale/tests/range_convert$(EXESUF)
 fate-sws-range-convert: CMD = run libswscale/tests/range_convert$(EXESUF)
