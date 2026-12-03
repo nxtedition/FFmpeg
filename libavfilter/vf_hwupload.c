@@ -355,7 +355,7 @@ static const AVOption hwupload_options[] = {
         { .str = NULL }, 0, 0, FLAGS
     },
     { "reuse_frames", "Maximum number of uploaded surfaces to cache for reuse (0 disables reuse)",
-      OFFSET(cache_size), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, FLAGS },
+      OFFSET(cache_size), AV_OPT_TYPE_INT, { .i64 = 1 }, 0, INT_MAX, FLAGS },
     { NULL }
 };
 
