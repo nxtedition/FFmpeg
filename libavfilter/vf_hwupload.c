@@ -151,6 +151,7 @@ static int hwupload_config_output(AVFilterLink *outlink)
     AVFilterLink   *inlink = avctx->inputs[0];
     FilterLink        *inl = ff_filter_link(inlink);
     HWUploadContext   *ctx = avctx->priv;
+    enum AVHWDeviceType device_type;
     int cache_size, err;
 
     hwupload_clear_cache(ctx);
@@ -191,10 +192,12 @@ static int hwupload_config_output(AVFilterLink *outlink)
     ctx->hwframes->width     = inlink->w;
     ctx->hwframes->height    = inlink->h;
 
-    // VideoToolbox writes source frame properties onto the pixel buffer.
-    cache_size = ctx->reuse_frames &&
-                 ctx->hwframes->device_ctx->type != AV_HWDEVICE_TYPE_VIDEOTOOLBOX
-                 ? ctx->cache_size : 0;
+    // These backends store per-frame properties on the surface itself.
+    device_type = ctx->hwframes->device_ctx->type;
+    cache_size = device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX ||
+                 device_type == AV_HWDEVICE_TYPE_QSV ||
+                 device_type == AV_HWDEVICE_TYPE_AMF ||
+                 !ctx->reuse_frames ? 0 : ctx->cache_size;
 
     if (avctx->extra_hw_frames >= 0) {
         // On a miss, up to cache_size - 1 surfaces stay pinned.

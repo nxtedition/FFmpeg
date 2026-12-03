@@ -16227,8 +16227,8 @@ Reuse uploaded hardware surfaces when software frames reference the same image.
 Each output frame carries the current input's timestamps, metadata and side data.
 Enable this when downstream filters treat the uploaded surfaces as read-only.
 Filters that need writable frames may require a hardware copy, which some devices
-do not support. Disabled by default. VideoToolbox uploads always use a fresh
-surface because frame properties are stored on the surface itself.
+do not support. Disabled by default. VideoToolbox, QSV and AMF uploads always
+use a fresh surface because frame properties can be stored on the surface itself.
 @item cache_size
 Maximum number of uploaded surfaces to retain when @option{reuse_frames} is
 enabled. The default is @code{1}, which reuses only consecutive frames. Larger
