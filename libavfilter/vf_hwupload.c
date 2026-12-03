@@ -52,7 +52,6 @@ typedef struct HWUploadContext {
     int cache_count;
 
     char *device_type;
-    int reuse_frames;
     int cache_size;
 } HWUploadContext;
 
@@ -196,8 +195,7 @@ static int hwupload_config_output(AVFilterLink *outlink)
     device_type = ctx->hwframes->device_ctx->type;
     cache_size = device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX ||
                  device_type == AV_HWDEVICE_TYPE_QSV ||
-                 device_type == AV_HWDEVICE_TYPE_AMF ||
-                 !ctx->reuse_frames ? 0 : ctx->cache_size;
+                 device_type == AV_HWDEVICE_TYPE_AMF ? 0 : ctx->cache_size;
 
     if (avctx->extra_hw_frames >= 0) {
         // On a miss, up to cache_size - 1 surfaces stay pinned.
@@ -356,10 +354,8 @@ static const AVOption hwupload_options[] = {
         OFFSET(device_type), AV_OPT_TYPE_STRING,
         { .str = NULL }, 0, 0, FLAGS
     },
-    { "reuse_frames", "Reuse the upload for repeated references to the same image",
-      OFFSET(reuse_frames), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS },
-    { "cache_size", "Maximum number of surfaces retained when reuse_frames is enabled",
-      OFFSET(cache_size), AV_OPT_TYPE_INT, { .i64 = 1 }, 1, INT_MAX, FLAGS },
+    { "reuse_frames", "Maximum number of uploaded surfaces to cache for reuse (0 disables reuse)",
+      OFFSET(cache_size), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, FLAGS },
     { NULL }
 };
 
