@@ -22,8 +22,10 @@
 #include "libavformat/avformat.h"
 #include "libavformat/internal.h"
 #include "libavformat/demux.h"
+#include "libavutil/avstring.h"
 #include "libavutil/opt.h"
 #include "libavutil/imgutils.h"
+#include "libavutil/pixdesc.h"
 #include "libavutil/time.h"
 
 #include "libndi_newtek_common.h"
@@ -263,6 +265,149 @@ static int ndi_read_header(AVFormatContext *avctx)
     return 0;
 }
 
+/*
+ * Look up attribute `name` inside the XML element [elem, end).
+ * Returns a pointer to the (unterminated) value and stores its length in *len.
+ */
+static const char *ndi_xml_attr(const char *elem, const char *end, const char *name, size_t *len)
+{
+    size_t name_len = strlen(name);
+    const char *p = elem;
+
+    while (p < end && (p = av_strnstr(p, name, end - p))) {
+        const char *v = p + name_len;
+
+        if (p > elem && av_isspace(p[-1])) {
+            while (v < end && av_isspace(*v))
+                v++;
+            if (v < end && *v == '=') {
+                v++;
+                while (v < end && av_isspace(*v))
+                    v++;
+                if (v < end && (*v == '"' || *v == '\'')) {
+                    const char quote = *v++;
+                    const char *e = memchr(v, quote, end - v);
+                    if (e) {
+                        *len = e - v;
+                        return v;
+                    }
+                }
+            }
+        }
+        p += name_len;
+    }
+
+    return NULL;
+}
+
+static int ndi_xml_value_is(const char *val, size_t len, const char *str)
+{
+    return len == strlen(str) && !strncmp(val, str, len);
+}
+
+/*
+ * Set colorimetry according to
+ * https://docs.ndi.video/all/developing-with-ndi/sdk/frame-types and
+ * https://docs.ndi.video/all/developing-with-ndi/sdk/hdr
+ *
+ * Without metadata, YUV video uses BT.601 for SD, Rec.709 for HD
+ * (xres > 720 || yres > 576) and Rec.2020 for UHD (xres > 1920 || yres > 1080).
+ * NDI 6 senders may override this per frame with
+ * <ndi_color_info primaries="..." transfer="..." matrix="..."/> in p_metadata.
+ * YUV is limited range. RGB frames are produced by the SDK in full range and
+ * keep the primaries and transfer function of the source.
+ */
+static void ndi_set_color_properties(AVFormatContext *avctx, AVCodecParameters *par,
+                                     const NDIlib_video_frame_v2_t *v, int is_rgb)
+{
+    const int is_field = v->frame_format_type == NDIlib_frame_format_type_field_0 ||
+                         v->frame_format_type == NDIlib_frame_format_type_field_1;
+    const int frame_height = is_field ? v->yres * 2 : v->yres;
+    const int is_625 = frame_height >= 576;
+    const char *elem = v->p_metadata ? strstr(v->p_metadata, "<ndi_color_info") : NULL;
+    const char *end = NULL;
+    const char *val;
+    size_t len;
+
+    if (v->xres > 1920 || frame_height > 1080) {
+        par->color_primaries = AVCOL_PRI_BT2020;
+        par->color_trc       = AVCOL_TRC_BT2020_10;
+        par->color_space     = AVCOL_SPC_BT2020_NCL;
+    } else if (v->xres > 720 || frame_height > 576) {
+        par->color_primaries = AVCOL_PRI_BT709;
+        par->color_trc       = AVCOL_TRC_BT709;
+        par->color_space     = AVCOL_SPC_BT709;
+    } else {
+        par->color_primaries = is_625 ? AVCOL_PRI_BT470BG : AVCOL_PRI_SMPTE170M;
+        par->color_trc       = AVCOL_TRC_SMPTE170M;
+        par->color_space     = is_625 ? AVCOL_SPC_BT470BG : AVCOL_SPC_SMPTE170M;
+    }
+
+    if (elem) {
+        const char c = elem[strlen("<ndi_color_info")];
+        if (av_isspace(c) || c == '/' || c == '>')
+            end = strchr(elem, '>');
+    }
+
+    if (end) {
+        av_log(avctx, AV_LOG_VERBOSE, "NDI color info: %.*s\n", (int)(end - elem + 1), elem);
+
+        if ((val = ndi_xml_attr(elem, end, "primaries", &len))) {
+            if (ndi_xml_value_is(val, len, "bt_601"))
+                par->color_primaries = is_625 ? AVCOL_PRI_BT470BG : AVCOL_PRI_SMPTE170M;
+            else if (ndi_xml_value_is(val, len, "bt_709"))
+                par->color_primaries = AVCOL_PRI_BT709;
+            else if (ndi_xml_value_is(val, len, "bt_2020") ||
+                     ndi_xml_value_is(val, len, "bt_2100"))
+                par->color_primaries = AVCOL_PRI_BT2020;
+            else
+                av_log(avctx, AV_LOG_WARNING, "Unknown NDI color primaries '%.*s'\n", (int)len, val);
+        }
+
+        if ((val = ndi_xml_attr(elem, end, "transfer", &len))) {
+            if (ndi_xml_value_is(val, len, "bt_601"))
+                par->color_trc = AVCOL_TRC_SMPTE170M;
+            else if (ndi_xml_value_is(val, len, "bt_709"))
+                par->color_trc = AVCOL_TRC_BT709;
+            else if (ndi_xml_value_is(val, len, "bt_2020"))
+                par->color_trc = AVCOL_TRC_BT2020_10;
+            else if (ndi_xml_value_is(val, len, "bt_2100_hlg"))
+                par->color_trc = AVCOL_TRC_ARIB_STD_B67;
+            else if (ndi_xml_value_is(val, len, "bt_2100_pq"))
+                par->color_trc = AVCOL_TRC_SMPTE2084;
+            else
+                av_log(avctx, AV_LOG_WARNING, "Unknown NDI color transfer '%.*s'\n", (int)len, val);
+        }
+
+        if ((val = ndi_xml_attr(elem, end, "matrix", &len))) {
+            if (ndi_xml_value_is(val, len, "bt_601"))
+                par->color_space = is_625 ? AVCOL_SPC_BT470BG : AVCOL_SPC_SMPTE170M;
+            else if (ndi_xml_value_is(val, len, "bt_709"))
+                par->color_space = AVCOL_SPC_BT709;
+            else if (ndi_xml_value_is(val, len, "bt_2020") ||
+                     ndi_xml_value_is(val, len, "bt_2100"))
+                par->color_space = AVCOL_SPC_BT2020_NCL;
+            else
+                av_log(avctx, AV_LOG_WARNING, "Unknown NDI color matrix '%.*s'\n", (int)len, val);
+        }
+    }
+
+    if (is_rgb) {
+        par->color_space     = AVCOL_SPC_RGB;
+        par->color_range     = AVCOL_RANGE_JPEG;
+        par->chroma_location = AVCHROMA_LOC_UNSPECIFIED;
+    } else {
+        par->color_range     = AVCOL_RANGE_MPEG;
+        par->chroma_location = AVCHROMA_LOC_LEFT;
+    }
+
+    av_log(avctx, AV_LOG_VERBOSE, "Video color: primaries=%s, trc=%s, space=%s, range=%s\n",
+           av_color_primaries_name(par->color_primaries),
+           av_color_transfer_name(par->color_trc),
+           av_color_space_name(par->color_space),
+           av_color_range_name(par->color_range));
+}
+
 static int ndi_create_video_stream(AVFormatContext *avctx, NDIlib_video_frame_v2_t *v)
 {
     AVStream *st;
@@ -311,6 +456,9 @@ static int ndi_create_video_stream(AVFormatContext *avctx, NDIlib_video_frame_v2
         av_log(avctx, AV_LOG_ERROR, "Unsupported video stream format, v->FourCC=%d\n", v->FourCC);
         return AVERROR(EINVAL);
     }
+
+    ndi_set_color_properties(avctx, st->codecpar, v,
+                             st->codecpar->format != AV_PIX_FMT_UYVY422);
 
     avpriv_set_pts_info(st, 64, 1, NDI_TIME_BASE);
 
