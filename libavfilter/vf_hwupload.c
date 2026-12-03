@@ -16,10 +16,14 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <limits.h>
+#include <string.h>
+
 #include "libavutil/buffer.h"
 #include "libavutil/hwcontext.h"
 #include "libavutil/hwcontext_internal.h"
 #include "libavutil/log.h"
+#include "libavutil/mem.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/opt.h"
 
@@ -27,6 +31,14 @@
 #include "filters.h"
 #include "formats.h"
 #include "video.h"
+
+typedef struct HWUploadCacheEntry {
+    AVFrame *surface;
+    AVBufferRef *buf[AV_NUM_DATA_POINTERS];
+    const uint8_t *data[AV_NUM_DATA_POINTERS];
+    int linesize[AV_NUM_DATA_POINTERS];
+    int format;
+} HWUploadCacheEntry;
 
 typedef struct HWUploadContext {
     const AVClass *class;
@@ -36,17 +48,28 @@ typedef struct HWUploadContext {
     AVBufferRef       *hwframes_ref;
     AVHWFramesContext *hwframes;
 
-    AVFrame *last_input;
-    AVFrame *last_upload;
+    HWUploadCacheEntry *cache;
+    int cache_count;
 
     char *device_type;
     int reuse_frames;
+    int cache_size;
 } HWUploadContext;
+
+static void hwupload_evict(HWUploadContext *ctx)
+{
+    HWUploadCacheEntry *entry = &ctx->cache[--ctx->cache_count];
+
+    for (int i = 0; i < AV_NUM_DATA_POINTERS; i++)
+        av_buffer_unref(&entry->buf[i]);
+    av_frame_free(&entry->surface);
+}
 
 static void hwupload_clear_cache(HWUploadContext *ctx)
 {
-    av_frame_free(&ctx->last_input);
-    av_frame_free(&ctx->last_upload);
+    while (ctx->cache_count)
+        hwupload_evict(ctx);
+    av_freep(&ctx->cache);
 }
 
 static int hwupload_init(AVFilterContext *avctx)
@@ -128,7 +151,7 @@ static int hwupload_config_output(AVFilterLink *outlink)
     AVFilterLink   *inlink = avctx->inputs[0];
     FilterLink        *inl = ff_filter_link(inlink);
     HWUploadContext   *ctx = avctx->priv;
-    int err;
+    int cache_size, err;
 
     hwupload_clear_cache(ctx);
     av_buffer_unref(&ctx->hwframes_ref);
@@ -168,12 +191,32 @@ static int hwupload_config_output(AVFilterLink *outlink)
     ctx->hwframes->width     = inlink->w;
     ctx->hwframes->height    = inlink->h;
 
-    if (avctx->extra_hw_frames >= 0)
-        ctx->hwframes->initial_pool_size = 2 + avctx->extra_hw_frames;
+    // VideoToolbox writes source frame properties onto the pixel buffer.
+    cache_size = ctx->reuse_frames &&
+                 ctx->hwframes->device_ctx->type != AV_HWDEVICE_TYPE_VIDEOTOOLBOX
+                 ? ctx->cache_size : 0;
+
+    if (avctx->extra_hw_frames >= 0) {
+        // On a miss, up to cache_size - 1 surfaces stay pinned.
+        int extra_cache_frames = FFMAX(cache_size - 1, 0);
+        if (avctx->extra_hw_frames > INT_MAX - 2 - extra_cache_frames) {
+            err = AVERROR(EINVAL);
+            goto fail;
+        }
+        ctx->hwframes->initial_pool_size = 2 + avctx->extra_hw_frames + extra_cache_frames;
+    }
 
     err = av_hwframe_ctx_init(ctx->hwframes_ref);
     if (err < 0)
         goto fail;
+
+    if (cache_size) {
+        ctx->cache = av_calloc(cache_size, sizeof(*ctx->cache));
+        if (!ctx->cache) {
+            err = AVERROR(ENOMEM);
+            goto fail;
+        }
+    }
 
     outl->hw_frames_ctx = av_buffer_ref(ctx->hwframes_ref);
     if (!outl->hw_frames_ctx) {
@@ -184,13 +227,15 @@ static int hwupload_config_output(AVFilterLink *outlink)
     return 0;
 
 fail:
+    hwupload_clear_cache(ctx);
     av_buffer_unref(&ctx->hwframes_ref);
     return err;
 }
 
-static int same_image(const AVFrame *a, const AVFrame *b)
+static int same_image(const HWUploadCacheEntry *a, const AVFrame *b)
 {
-    if (a->format != b->format || a->width != b->width || a->height != b->height)
+    if (a->format != b->format ||
+        a->surface->width != b->width || a->surface->height != b->height)
         return 0;
 
     for (int i = 0; i < AV_NUM_DATA_POINTERS; i++) {
@@ -214,27 +259,33 @@ static int hwupload_filter_frame(AVFilterLink *link, AVFrame *input)
     AVFrame *cached = NULL;
     int cache_upload, err;
 
-    if (input->format == outlink->format) {
-        if (ctx->last_input)
-            hwupload_clear_cache(ctx);
+    if (input->format == outlink->format)
         return ff_filter_frame(outlink, input);
-    }
-
-    if (ctx->last_input) {
-        if (same_image(ctx->last_input, input)) {
-            output = av_frame_clone(ctx->last_upload);
-            if (!output) {
-                err = AVERROR(ENOMEM);
-                goto fail;
-            }
-            goto copy_props;
-        }
-        hwupload_clear_cache(ctx);
-    }
 
     // A repeat needs another live reference to the source image.
-    cache_upload = ctx->reuse_frames && !input->hw_frames_ctx && input->buf[0] &&
+    cache_upload = ctx->cache && !input->hw_frames_ctx && input->buf[0] &&
                    av_buffer_get_ref_count(input->buf[0]) > 1;
+    for (int i = 0; cache_upload && i < ctx->cache_count; i++) {
+        if (!same_image(&ctx->cache[i], input))
+            continue;
+
+        output = av_frame_clone(ctx->cache[i].surface);
+        if (!output) {
+            err = AVERROR(ENOMEM);
+            goto fail;
+        }
+
+        if (i) {
+            HWUploadCacheEntry entry = ctx->cache[i];
+
+            memmove(ctx->cache + 1, ctx->cache, i * sizeof(*ctx->cache));
+            ctx->cache[0] = entry;
+        }
+        goto copy_props;
+    }
+
+    if (ctx->cache && ctx->cache_count == ctx->cache_size)
+        hwupload_evict(ctx);
 
     output = ff_get_video_buffer(outlink, outlink->w, outlink->h);
     if (!output) {
@@ -262,12 +313,20 @@ copy_props:
         goto fail;
 
     if (cached) {
-        ctx->last_input = input;
-        ctx->last_upload = cached;
-    } else {
-        av_frame_free(&input);
+        HWUploadCacheEntry *entry = ctx->cache;
+
+        memmove(entry + 1, entry, ctx->cache_count * sizeof(*entry));
+        entry->surface = cached;
+        entry->format = input->format;
+        memcpy(entry->data, input->data, sizeof(entry->data));
+        memcpy(entry->linesize, input->linesize, sizeof(entry->linesize));
+        // Retain the source buffers for identity and copy-on-write.
+        memcpy(entry->buf, input->buf, sizeof(entry->buf));
+        memset(input->buf, 0, sizeof(input->buf));
+        ctx->cache_count++;
     }
 
+    av_frame_free(&input);
     return ff_filter_frame(outlink, output);
 
 fail:
@@ -294,8 +353,10 @@ static const AVOption hwupload_options[] = {
         OFFSET(device_type), AV_OPT_TYPE_STRING,
         { .str = NULL }, 0, 0, FLAGS
     },
-    { "reuse_frames", "Reuse the upload for consecutive references to the same image",
+    { "reuse_frames", "Reuse the upload for repeated references to the same image",
       OFFSET(reuse_frames), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS },
+    { "cache_size", "Maximum number of surfaces retained when reuse_frames is enabled",
+      OFFSET(cache_size), AV_OPT_TYPE_INT, { .i64 = 1 }, 1, INT_MAX, FLAGS },
     { NULL }
 };
 
