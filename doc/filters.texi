@@ -16222,6 +16222,12 @@ The following additional parameters are accepted:
 @item derive_device @var{type}
 Rather than using the device supplied at initialisation, instead derive a new
 device of type @var{type} from the device the input frames exist on.
+@item reuse_frames
+Reuse the previous hardware surface when consecutive software frames reference
+the same image. Each output frame carries the current input's timestamps and
+metadata. Enable this when downstream filters treat the uploaded surfaces as
+read-only. Filters that need writable frames may require a hardware copy,
+which some devices do not support. Disabled by default.
 @end table
 
 @anchor{hwupload_cuda}

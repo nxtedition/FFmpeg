@@ -1151,6 +1151,11 @@ $(FATE_SCALE_CUDA-yes): $(FFMPEG)
 
 fate-filter-scale_cuda: $(FATE_SCALE_CUDA-yes)
 
+FATE_HWUPLOAD-$(call FILTERFRAMECRC, TESTSRC2 FPS TPAD HWUPLOAD HWDOWNLOAD FORMAT, FFMPEG LAVFI_INDEV VULKAN) += fate-filter-hwupload-vulkan-repeats
+fate-filter-hwupload-vulkan-repeats: $(FFMPEG)
+fate-filter-hwupload-vulkan-repeats: CMD = framecrc -init_hw_device vulkan=vk -filter_hw_device vk -f lavfi -i testsrc2=s=32x24:r=2:d=1 -vf fps=4,tpad=stop_mode=clone:stop=2,hwupload=reuse_frames=1,hwdownload,format=yuv420p
+FATE_HW-yes += $(FATE_HWUPLOAD-yes)
+
 fate-vfilter: $(FATE_FILTER-yes) $(FATE_FILTER_SAMPLES-yes) $(FATE_FILTER_VSYNTH-yes) $(FATE_LIBAVFILTER-yes)
 
 fate-filter: fate-afilter fate-vfilter $(FATE_METADATA_FILTER-yes) $(FATE_FILTER_FFPROBE-yes)
