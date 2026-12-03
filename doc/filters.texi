@@ -16222,6 +16222,17 @@ The following additional parameters are accepted:
 @item derive_device @var{type}
 Rather than using the device supplied at initialisation, instead derive a new
 device of type @var{type} from the device the input frames exist on.
+@item reuse_frames
+Maximum number of uploaded surfaces to retain for reuse when software frames
+reference the same image. The default @code{1} reuses only consecutive frames.
+Larger values also allow reuse after intervening frames. On a miss at capacity
+the least recently used entry is discarded. Set @code{0} to disable reuse.
+
+Each output frame carries the current input's timestamps, metadata and side data.
+Set @code{0} when downstream filters need independently writable surfaces.
+Making a shared frame writable may require a hardware copy, which some devices
+do not support. VideoToolbox, QSV and AMF uploads always use a fresh surface
+because frame properties can be stored on the surface itself.
 @end table
 
 @anchor{hwupload_cuda}
