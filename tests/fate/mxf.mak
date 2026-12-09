@@ -95,6 +95,14 @@ fate-mxf-prores-bff: CMD = transcode "rawvideo -s 352x288 -pix_fmt yuv420p" test
     "-frames:v 2 -vf scale=720:576,format=yuv422p10,setfield=bff -c:v prores -flags +ildct" "-c copy" "-nofind_stream_info -show_entries stream=field_order"
 $(FATE_MXF_PRORES_FIELDS-yes): tests/data/vsynth1.yuv
 
+# The stored FFV1 raster retains its field order without an interface line map.
+FATE_MXF_FFV1-$(call ENCDEC, FFV1, MXF, FFMPEG FFPROBE LAVFI_INDEV WRAPPED_AVFRAME_DECODER \
+    TESTSRC2_FILTER SETFIELD_FILTER) += fate-mxf-ffv1-no-line-map
+fate-mxf-ffv1-no-line-map: CMD = run_with_temp \
+    "$(FFMPEG) -nostdin -v error -f lavfi -i testsrc2=size=720x486:rate=25,setfield=bff -frames:v 1 -c:v ffv1 -level 1 -threads 1 -flags +bitexact -fflags +bitexact -y" \
+    "ffprobe$(PROGSSUF)$(EXESUF) -bitexact -v error -fflags +noparse+nofillin -show_entries stream=field_order:frame=interlaced_frame,top_field_first -of compact" mxf
+
+FATE_FFMPEG_FFPROBE += $(FATE_MXF_FFV1-yes)
 FATE_SAMPLES_FFMPEG += $(FATE_MXF-yes)
 FATE_SAMPLES_FFMPEG_FFPROBE += $(FATE_MXF_FFMPEG_FFPROBE-yes)
 FATE_SAMPLES_FFPROBE += $(FATE_MXF_PROBE-yes)
@@ -108,15 +116,17 @@ FATE_FFMPEG += $(FATE_MXF_INDEX-yes)
 
 # DV CBE with PCM alternating 1602 and 1601 samples at 30000/1001 and
 # 136, 492 and 2 byte ANC packets keeps a constant edit unit byte count.
-FATE_MXF_INDEX_FFPROBE-$(call REMUX, MXF, LAVFI_INDEV TESTSRC2_FILTER FORMAT_FILTER ANULLSRC_FILTER AFORMAT_FILTER DVVIDEO_ENCODER PCM_S24LE_ENCODER \
-                                          PCM_S32$(if $(filter yes,$(HAVE_BIGENDIAN)),BE,LE)_DECODER PCM_RECHUNK_BSF WRAPPED_AVFRAME_DECODER \
-                                          MCC_DEMUXER) += fate-mxf-pcm-anc-cbe
+FATE_MXF_INDEX_FFPROBE-$(call REMUX, MXF, TESTSRC2_FILTER FORMAT_FILTER ANULLSRC_FILTER DVVIDEO_ENCODER PCM_S24LE_ENCODER \
+                                          PCM_RECHUNK_BSF MCC_DEMUXER) += fate-mxf-pcm-anc-cbe
 tests/data/mxf-anc.mcc: TAG = COPY
 tests/data/mxf-anc.mcc: $(SRC_PATH)/tests/mxf-anc.mcc | tests/data
 	$(M)cp $< $@
 
 fate-mxf-pcm-anc-cbe: tests/data/mxf-anc.mcc
-fate-mxf-pcm-anc-cbe: CMD = transcode lavfi "testsrc2=s=720x480:r=30000/1001:d=0.1001,format=yuv411p[out0];anullsrc=r=48000:cl=5.0:d=0.1001,aformat=s32[out1]" mxf "-map 0:v -map 0:a -map 1:d -c:v dvvideo -c:a pcm_s24le -c:d copy" "-map 0 -c copy" "-show_entries packet=stream_index,pos,size -of compact" "-eia608_extract 0 -f mcc -i $(TARGET_PATH)/tests/data/mxf-anc.mcc"
+fate-mxf-pcm-anc-cbe: CMD = transcode "mcc -eia608_extract 0" tests/data/mxf-anc.mcc mxf \
+    "-filter_complex testsrc2=s=720x480:r=30000/1001:d=0.1001,format=yuv411p[v];anullsrc=r=48000:cl=5.0:d=0.1001[a] \
+     -map [v] -map [a] -map 0:d -c:v dvvideo -c:a pcm_s24le -c:d copy" \
+    "-map 0 -c copy" "-show_entries packet=stream_index,pos,size -of compact"
 
 # VBE with 27 channel s16 PCM at 30000/1001: the 1601 sample elements are padded
 # so the delta of the next track is constant, and the 1602 sample KLV, which ends
@@ -130,4 +140,4 @@ FATE_FFMPEG_FFPROBE += $(FATE_MXF_INDEX_FFPROBE-yes)
 
 fate-mxf: $(if $(CONFIG_FFMPEG),$(FATE_MXF-yes) $(FATE_MXF_INDEX-yes))
 fate-mxf: $(if $(CONFIG_FFPROBE),$(FATE_MXF_PROBE-yes))
-fate-mxf: $(if $(call ALLYES, FFMPEG FFPROBE),$(FATE_MXF_FFMPEG_FFPROBE-yes) $(FATE_MXF_INDEX_FFPROBE-yes) $(FATE_MXF_PRORES_FIELDS-yes))
+fate-mxf: $(if $(call ALLYES, FFMPEG FFPROBE),$(FATE_MXF_FFMPEG_FFPROBE-yes) $(FATE_MXF_INDEX_FFPROBE-yes) $(FATE_MXF_PRORES_FIELDS-yes) $(FATE_MXF_FFV1-yes))

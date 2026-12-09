@@ -375,6 +375,8 @@ int ff_h264_update_thread_context(AVCodecContext *dst,
     av_refstruct_replace(&h->ps.pps, h1->ps.pps);
     h->ps.sps = h1->ps.sps;
 
+    h->sps_history = h1->sps_history;
+
     if (need_reinit || !inited) {
         h->width     = h1->width;
         h->height    = h1->height;
@@ -1081,6 +1083,41 @@ static enum AVPixelFormat non_j_pixfmt(enum AVPixelFormat a)
     }
 }
 
+static void update_sps_depth(H264Context *h, const SPS *sps)
+{
+    const uint32_t crc = sps->payload_crc;
+    const int count = h->sps_history.count;
+    const int capacity = FF_ARRAY_ELEMS(h->sps_history.seen);
+    const int can_reset = h->sps_history.can_reset;
+    /* Once the list overflows, any SPS could be a replay. */
+    int known = count > capacity;
+    int depth = h->avctx->has_b_frames;
+
+    if (count && h->sps_history.active_crc == crc && !can_reset)
+        return;
+
+    h->sps_history.can_reset = 0;
+    if (count)
+        h->sps_history.max_depth = FFMAX(h->sps_history.max_depth, depth);
+    h->sps_history.active_crc = crc;
+
+    for (int i = 0; i < count && !known; i++)
+        known = h->sps_history.seen[i] == crc;
+    if (!known) {
+        if (count < capacity)
+            h->sps_history.seen[count] = crc;
+        h->sps_history.count++;
+    }
+
+    /* The output queue is empty until the first successful setup after a
+     * flush, so only then may the depth return to the caller's value. */
+    if (can_reset)
+        depth = h->has_b_frames_from_caller;
+    if (!sps->bitstream_restriction_flag && (known || !can_reset))
+        depth = FFMAX(depth, h->sps_history.max_depth);
+    h->avctx->has_b_frames = depth;
+}
+
 static int h264_init_ps(H264Context *h, const H264SliceContext *sl, int first_slice)
 {
     const SPS *sps;
@@ -1192,6 +1229,9 @@ static int h264_init_ps(H264Context *h, const H264SliceContext *sl, int first_sl
             return ret;
         }
     }
+
+    /* Do not change the depth history until the new setup succeeds. */
+    update_sps_depth(h, sps);
 
     return 0;
 }
@@ -2740,6 +2780,14 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
                              sl->mb_y, ER_MB_ERROR);
                 return AVERROR_INVALIDDATA;
             }
+            if (h->slice_table[sl->mb_x + sl->mb_y * h->mb_stride] != 0xFFFF) {
+                av_log(h->avctx, AV_LOG_ERROR, "Slice overlaps with previous at %d\n",
+                       sl->mb_x + sl->mb_y * h->mb_width);
+                if (sl->mb_x != sl->resync_mb_x || sl->mb_y != sl->resync_mb_y)
+                    er_add_slice(sl, sl->resync_mb_x, sl->resync_mb_y,
+                                 sl->mb_x - 1, sl->mb_y, ER_MB_ERROR);
+                return AVERROR_INVALIDDATA;
+            }
 
             ret = ff_h264_decode_mb_cabac(h, sl);
 
@@ -2809,6 +2857,14 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
                        sl->next_slice_idx);
                 er_add_slice(sl, sl->resync_mb_x, sl->resync_mb_y, sl->mb_x,
                              sl->mb_y, ER_MB_ERROR);
+                return AVERROR_INVALIDDATA;
+            }
+            if (h->slice_table[sl->mb_x + sl->mb_y * h->mb_stride] != 0xFFFF) {
+                av_log(h->avctx, AV_LOG_ERROR, "Slice overlaps with previous at %d\n",
+                       sl->mb_x + sl->mb_y * h->mb_width);
+                if (sl->mb_x != sl->resync_mb_x || sl->mb_y != sl->resync_mb_y)
+                    er_add_slice(sl, sl->resync_mb_x, sl->resync_mb_y,
+                                 sl->mb_x - 1, sl->mb_y, ER_MB_ERROR);
                 return AVERROR_INVALIDDATA;
             }
 
@@ -2921,7 +2977,7 @@ int ff_h264_execute_decode_slices(H264Context *h)
         h->postpone_filter = 0;
 
         ret = decode_slice(avctx, &h->slice_ctx[0]);
-        h->mb_y = h->slice_ctx[0].mb_y;
+        h->mb_y = FFMAX(h->mb_y, h->slice_ctx[0].mb_y);
         if (ret < 0)
             goto finish;
     } else {

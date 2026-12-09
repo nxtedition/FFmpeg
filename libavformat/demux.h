@@ -245,6 +245,12 @@ int ff_read_packet(AVFormatContext *s, AVPacket *pkt);
 void ff_read_frame_flush(AVFormatContext *s);
 
 /**
+ * Reset the read state of one stream as ff_read_frame_flush() does for all
+ * of them, without flushing the packet queue.
+ */
+void ff_read_frame_flush_stream(AVFormatContext *s, AVStream *st);
+
+/**
  * Perform a binary search using av_index_search_timestamp() and
  * FFInputFormat.read_timestamp().
  *
@@ -420,5 +426,17 @@ int ff_itunes_parse_smpb(const char *value, int64_t *priming,
                          int64_t *remainder, int64_t *samples);
 
 int ff_buffer_packet(AVFormatContext *s, AVPacket *pkt);
+
+/**
+ * Apply the end trim of the stream to a packet whose decoded length the
+ * demuxer read from its payload, for a codec without a fixed frame size.
+ * The packet keeps its container duration, which a trimmed last packet
+ * shortens below its decoded length.
+ *
+ * @param samples decoded length of the packet, in samples at the stream
+ *                sample rate
+ * @return 0 or AVERROR(ENOMEM)
+ */
+int ff_end_trim_packet(AVStream *st, AVPacket *pkt, int64_t samples);
 
 #endif /* AVFORMAT_DEMUX_H */
