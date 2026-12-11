@@ -427,6 +427,17 @@ fate-filter-trim-time: CMD = framecrc -i $(SRC) -vf trim=0:0.09
 
 FATE_FILTER_VSYNTH-$(call FILTERDEMDEC, TRIM, IMAGE2, PGM) += $(FATE_TRIM)
 
+# 1 s frames cut at 2.5 s: the last kept frame ends at the cut, with trim and with -t.
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SETTB TRIM) += fate-filter-trim-last-frame
+fate-filter-trim-last-frame: CMD = framecrc -lavfi testsrc2=s=16x16:r=1:d=3,settb=1/10,trim=duration=2.5 -fps_mode passthrough -enc_time_base:v 1/10
+
+# The time end applies once end_frame stops keeping frames, and not before.
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SETTB SPLIT TRIM) += fate-filter-trim-last-frame-mixed
+fate-filter-trim-last-frame-mixed: CMD = framecrc -lavfi "testsrc2=s=16x16:r=1:d=5,settb=1/10,split[a][b];[a]trim=end_frame=2:duration=2.5[x];[b]trim=end_frame=4:duration=2.5[y]" -map "[x]" -map "[y]" -fps_mode passthrough -enc_time_base 1/10
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SETTB TRIM) += fate-filter-trim-output-duration
+fate-filter-trim-output-duration: CMD = framecrc -lavfi testsrc2=s=16x16:r=1:d=3,settb=1/10 -t 2.5 -fps_mode passthrough -enc_time_base:v 1/10
+
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 UNTILE) += fate-filter-untile
 fate-filter-untile: CMD = framecrc -lavfi testsrc2=d=1:r=2,untile=2x2
 
