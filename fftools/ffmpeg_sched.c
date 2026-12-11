@@ -2082,14 +2082,15 @@ static int send_to_mux(Scheduler *sch, SchMux *mux, unsigned stream_idx,
 update_schedule:
     // TODO: use atomics to check whether this changes trailing dts
     // to avoid locking unnecessarily
-    if (dts != AV_NOPTS_VALUE || !pkt) {
+    if (dts != AV_NOPTS_VALUE || end != AV_NOPTS_VALUE || !pkt) {
         pthread_mutex_lock(&sch->schedule_lock);
 
         if (pkt) {
             if (end != AV_NOPTS_VALUE &&
                 (ms->last_end == AV_NOPTS_VALUE || end > ms->last_end))
                 ms->last_end = end;
-            ms->last_dts_paced = dts + ms->dts_pacing_offset;
+            if (dts != AV_NOPTS_VALUE)
+                ms->last_dts_paced = dts + ms->dts_pacing_offset;
         } else {
             ms->source_finished = 1;
         }
