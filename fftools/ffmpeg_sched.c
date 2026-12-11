@@ -206,11 +206,13 @@ typedef struct SchMuxStream {
     ////////////////////////////////////////////////////////////
     // The following are protected by Scheduler.schedule_lock //
 
-    /* dts+duration of the last packet sent to this stream
-       in AV_TIME_BASE_Q, as observed by the muxer (no offset applied);
-       feeds progressing_dts() -> sch->last_dts -> CLI progress display */
-    int64_t             last_dts;
-    /* last_dts + dts_pacing_offset, kept on a common source timeline
+    /* latest pts+duration of the packets sent to this stream in
+       AV_TIME_BASE_Q, as observed by the muxer (no offset applied): how far
+       its presentation reaches. Feeds presented_end() -> sch->last_dts ->
+       CLI progress display */
+    int64_t             last_end;
+    /* dts+duration of the last packet sent to this stream plus
+       dts_pacing_offset, kept on a common source timeline
        across streams; consumed by trailing_dts() and the choke check
        in schedule_update_locked() */
     int64_t             last_dts_paced;
@@ -467,7 +469,7 @@ static int64_t trailing_dts(const Scheduler *sch)
     return min_dts == INT64_MAX ? AV_NOPTS_VALUE : min_dts;
 }
 
-static int64_t progressing_dts(const Scheduler *sch, int count_finished)
+static int64_t presented_end(const Scheduler *sch, int count_finished)
 {
     int64_t max_dts = INT64_MIN;
 
@@ -479,8 +481,8 @@ static int64_t progressing_dts(const Scheduler *sch, int count_finished)
 
             if (ms->source_finished && !count_finished)
                 continue;
-            if (ms->last_dts != AV_NOPTS_VALUE)
-                max_dts = FFMAX(max_dts, ms->last_dts);
+            if (ms->last_end != AV_NOPTS_VALUE)
+                max_dts = FFMAX(max_dts, ms->last_end);
         }
     }
 
@@ -714,7 +716,7 @@ int sch_add_mux_stream(Scheduler *sch, unsigned mux_idx)
     if (!ms->pre_mux_queue.fifo)
         return AVERROR(ENOMEM);
 
-    ms->last_dts       = AV_NOPTS_VALUE;
+    ms->last_end       = AV_NOPTS_VALUE;
     ms->last_dts_paced = AV_NOPTS_VALUE;
 
     return stream_idx;
@@ -1457,7 +1459,7 @@ static void schedule_update_locked(Scheduler *sch)
 
     dts = trailing_dts(sch);
 
-    atomic_store(&sch->last_dts, progressing_dts(sch, 0));
+    atomic_store(&sch->last_dts, presented_end(sch, 0));
 
     // initialize our internal state
 #define RESET_WAITER(field)                                                    \
@@ -2039,6 +2041,10 @@ static int send_to_mux(Scheduler *sch, SchMux *mux, unsigned stream_idx,
     int64_t dts = (pkt && pkt->dts != AV_NOPTS_VALUE)                                    ?
                   av_rescale_q(pkt->dts + pkt->duration, pkt->time_base, AV_TIME_BASE_Q) :
                   AV_NOPTS_VALUE;
+    // With reordering the last packet in decode order is not the last presented one.
+    int64_t end = (pkt && pkt->pts != AV_NOPTS_VALUE)                                    ?
+                  av_rescale_q(pkt->pts + pkt->duration, pkt->time_base, AV_TIME_BASE_Q) :
+                  dts;
 
     // queue the packet if the muxer cannot be started yet
     if (!atomic_load(&mux->mux_started)) {
@@ -2080,7 +2086,9 @@ update_schedule:
         pthread_mutex_lock(&sch->schedule_lock);
 
         if (pkt) {
-            ms->last_dts       = dts;
+            if (end != AV_NOPTS_VALUE &&
+                (ms->last_end == AV_NOPTS_VALUE || end > ms->last_end))
+                ms->last_end = end;
             ms->last_dts_paced = dts + ms->dts_pacing_offset;
         } else {
             ms->source_finished = 1;
@@ -2883,7 +2891,7 @@ int sch_stop(Scheduler *sch, int64_t *finish_ts)
     }
 
     if (finish_ts)
-        *finish_ts = progressing_dts(sch, 1);
+        *finish_ts = presented_end(sch, 1);
 
     sch->state = SCH_STATE_STOPPED;
 
