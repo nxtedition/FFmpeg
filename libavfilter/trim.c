@@ -139,8 +139,10 @@ static int trim_filter_frame(AVFilterLink *inlink, AVFrame *frame)
     s->nb_frames++;
 
     /* The last kept frame would otherwise be presented past the end until its
-     * own duration ran out. */
-    if (s->end_frame == INT64_MAX && frame->pts != AV_NOPTS_VALUE && frame->duration > 0) {
+     * own duration ran out. The limits are a union: while end_frame still
+     * keeps the next frame, the output goes on past the time end. */
+    if ((s->end_frame == INT64_MAX || s->nb_frames >= s->end_frame) &&
+        frame->pts != AV_NOPTS_VALUE && frame->duration > 0) {
         int64_t end = s->end_pts;
         if (s->duration_end_pts != AV_NOPTS_VALUE &&
             (end == AV_NOPTS_VALUE || s->duration_end_pts > end))
