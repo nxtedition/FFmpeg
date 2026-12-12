@@ -991,18 +991,14 @@ typedef struct AVCodecContext {
 #endif
 
     /**
-     * minimum MB Lagrange multiplier, 0 for automatic.
-     * With MPEG-2 nonlinear quantization, automatic limits follow the picture
-     * limits including picture-type factors. Otherwise the default is 2*FF_QP2LAMBDA.
+     * minimum MB Lagrange multiplier
      * - encoding: Set by user.
      * - decoding: unused
      */
     int mb_lmin;
 
     /**
-     * maximum MB Lagrange multiplier, 0 for automatic.
-     * With MPEG-2 nonlinear quantization, automatic limits follow the picture
-     * limits including picture-type factors. Otherwise the default is 31*FF_QP2LAMBDA.
+     * maximum MB Lagrange multiplier
      * - encoding: Set by user.
      * - decoding: unused
      */
