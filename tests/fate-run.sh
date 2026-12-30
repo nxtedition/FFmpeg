@@ -23,10 +23,12 @@ cmp_target=${13:-0}
 size_tolerance=${14:-0}
 cmp_unit=${15:-2}
 gen=${16:-no}
+test "$cmp" != null || gen=no # A test without a reference file has nothing to generate
 hwaccel=${17:-none}
 report_type=${18:-standard}
 keep=${19:-0}
 test "$keep" -ge 1 || cleanfiles=${20}
+cleandir=
 
 outdir="tests/data/fate"
 outfile="${outdir}/${test}"
@@ -233,7 +235,7 @@ mxf_field_order(){
         { cat "$probe_file" >&2; return 1; }
     if [ -n "${mxf_expected_layout-}" ]; then
         awk -v expected="$mxf_expected_layout" '
-            /] FrameLayout:/ { actual = $NF }
+            /] FrameLayout:/ { actual = $NF; sub(/\r$/, "", actual) }
             END {
                 if (actual == expected)
                     exit 0
@@ -412,6 +414,86 @@ transcode(){
         -f $final_encode_muxer - || return
     test -z "$ffprobe_opts" || \
         run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads $ffprobe_opts $tencfile || return
+}
+
+# The MD5 of the Frames and their dimensions, without the other header lines
+# of framemd5. Every Frame is hashed (-fps_mode passthrough: no Frame dropped
+# or duplicated on its timestamp), ffmpeg exits with an error on a corrupt
+# Frame (-xerror), and its status is checked before the filtering: the status
+# of a pipe is the one of its last command on the shells without pipefail. No
+# Frame is a failure too, reported on stderr as the caller captures stdout.
+frames_md5(){
+    md5=$(framemd5 -xerror "$@" -fps_mode passthrough) || return
+    frames=$(printf '%s\n' "$md5" | grep '^[0-9]') || { echo "no Frame" >&2; return 1; }
+    printf '%s\n' "$md5" | grep '^#dimensions '
+    printf '%s\n' "$frames"
+}
+
+# Lossless round trips, checked by comparing the MD5 of the decoded Frames
+# with the ones of the source Frames; the test fails when they differ, and
+# needs no reference file (CMP = null). Without a hwaccel: software encoder,
+# software decoder. With a hwaccel: software encoder then hwaccel decoder,
+# then the hardware encoder (hw_enc_opt, when given) then software decoder.
+# The source and the software decoder take the output options dec_out (e.g.
+# a pixel format); the hwaccel decoder takes input options in hw_dec_in (e.g.
+# a hw output format, so that a fallback to the software decoder fails) and
+# output options in hw_dec_out (e.g. the download filters). On failure, the
+# MD5 of the source and of the decoding which differs are printed. A test
+# without any encoder to run fails.
+enc_dec_lossless(){
+    src_fmt=$1
+    srcfile=$2
+    enc_opt=$3
+    dec_out=$4
+    hw_enc_opt=$5
+    hw_dec_in=$6
+    hw_dec_out=$7
+    encfile="${outdir}/${test}.nut"
+    test $keep -ge 1 || cleanfiles="$cleanfiles $encfile"
+    if [ "$src_fmt" = "lavfi" ]; then
+        tsrcfile="$srcfile"
+    else
+        tsrcfile=$(target_path $srcfile)
+    fi
+    tencfile=$(target_path $encfile)
+    if [ -z "$enc_opt" ] && { [ "$hwaccel" = none ] || [ -z "$hw_enc_opt" ]; }; then
+        echo "no encoder to run"
+        return 1
+    fi
+    hw=$hwaccel
+    hwaccel=none
+    src_md5=$(frames_md5 -f $src_fmt -i $tsrcfile $dec_out) || return
+    echo "source:"
+    echo "$src_md5"
+    if [ -n "$enc_opt" ]; then
+        ffmpeg -f $src_fmt -i $tsrcfile $enc_opt -bitexact -f nut -y $tencfile || return
+        if [ "$hw" = none ]; then
+            dec_md5=$(frames_md5 -i $tencfile $dec_out) || return
+            what="software decoding"
+        else
+            hwaccel=$hw
+            dec_md5=$(frames_md5 $hw_dec_in -i $tencfile $hw_dec_out) || return
+            hwaccel=none
+            what="$hw decoding of the software encoding"
+        fi
+        if [ "$dec_md5" != "$src_md5" ]; then
+            echo "$what:"
+            echo "$dec_md5"
+            hwaccel=$hw
+            return 1
+        fi
+    fi
+    if [ "$hw" != none ] && [ -n "$hw_enc_opt" ]; then
+        ffmpeg -f $src_fmt -i $tsrcfile $hw_enc_opt -bitexact -f nut -y $tencfile || return
+        dec_md5=$(frames_md5 -i $tencfile $dec_out) || return
+        if [ "$dec_md5" != "$src_md5" ]; then
+            echo "software decoding of the hardware encoding:"
+            echo "$dec_md5"
+            hwaccel=$hw
+            return 1
+        fi
+    fi
+    hwaccel=$hw
 }
 
 dv_720p_sparse_audio(){
@@ -856,6 +938,60 @@ seek_concat(){
     run libavformat/tests/seek${EXECSUF} $(target_path $concatfile) -safe 0 "$@"
 }
 
+seek_output(){
+    format=$1
+    output_args=$2
+    shift 2
+
+    file="${outdir}/${test}.${format}"
+    cleanfiles="$cleanfiles $file"
+
+    ffmpeg $output_args -fflags +bitexact -f $format -y $(target_path $file) || return
+    run libavformat/tests/seek${EXECSUF} $(target_path $file) "$@"
+}
+
+# Seek in the first $1 bytes of the output.
+seek_cut_output(){
+    size=$1
+    format=$2
+    output_args=$3
+    shift 3
+
+    file="${outdir}/${test}.${format}"
+    cleanfiles="$cleanfiles $file ${file}.cut"
+
+    ffmpeg $output_args -fflags +bitexact -f $format -y $(target_path $file) || return
+    dd if=$file of=${file}.cut bs=$size count=1 2>/dev/null
+    run libavformat/tests/seek${EXECSUF} $(target_path ${file}.cut) "$@"
+}
+
+seek_chained_output(){
+    output_args=$1
+    shift
+
+    file="${outdir}/${test}.ogg"
+    cleanfiles="$cleanfiles $file ${file}.1 ${file}.2"
+
+    ffmpeg $output_args -fflags +bitexact -serial_offset 1 -f ogg -y $(target_path ${file}.1) || return
+    ffmpeg $output_args -fflags +bitexact -serial_offset 2 -f ogg -y $(target_path ${file}.2) || return
+    cat ${file}.1 ${file}.2 > $file
+    run libavformat/tests/seek${EXECSUF} $(target_path $file) "$@"
+}
+
+seek_concat_output(){
+    output_args=$1
+    shift
+
+    file="${outdir}/${test}.ogg"
+    concatfile="${outdir}/${test}.ffconcat"
+    cleanfiles="$cleanfiles $file $concatfile"
+
+    ffmpeg $output_args -fflags +bitexact -f ogg -y $(target_path $file) || return
+    printf "ffconcat version 1.0\nfile %s\nduration 5\nfile %s\nduration 5\n" \
+        "${test}.ogg" "${test}.ogg" > $concatfile
+    run libavformat/tests/seek${EXECSUF} $(target_path $concatfile) "$@"
+}
+
 seek_staggered(){
     sample=$1
     offset=$2
@@ -890,6 +1026,124 @@ generic_tags(){
 
 null(){
     :
+}
+
+# Make an empty directory for the files of the test.
+output_dir(){
+    filesdir="${outdir:?}/${test:?}.dir"
+    target_dir=${target_exec:+$target_path/}$filesdir
+    rm -rf "$filesdir" && mkdir -p "$filesdir" || return
+    test "$keep" -ge 1 || cleandir=$filesdir
+}
+
+# List every file below the output directory.
+list_files(){
+    (cd "$filesdir" && find . -type f | sort)
+}
+
+# Print the given text files of the output directory.
+show_files(){
+    for file in "$@"; do
+        echo "== $file"
+        cat "$filesdir/$file" || return
+    done
+}
+
+# Compare the packets of two inputs, given as input and output options.
+same_packets(){
+    for packets in 1 2; do
+        framecrc $1 -c copy > "$filesdir/packets$packets" || return
+        shift
+    done
+    grep -c "^[0-9]" "$filesdir/packets1" &&
+        diff -u "$filesdir/packets1" "$filesdir/packets2"
+}
+
+# Print whether ffmpeg accepts its arguments. Its errors exit with 160 to 254, 8
+# for an unknown name, or 127 in some Windows shells. It exits with 255 after a
+# signal, and crashes and sanitizers have other values. 127 can also mean that
+# ffmpeg did not run, so its exit message is required.
+try(){
+    run ffmpeg${PROGSUF}${EXECSUF} -nostdin -v verbose -y "$@" 2>"$filesdir/try.log"
+    status=$?
+    cat "$filesdir/try.log" >&2
+    grep -q "Exiting with exit code" "$filesdir/try.log" || status="$status without an exit message"
+    rm -f "$filesdir/try.log"
+    case $status in
+        0) echo accepted ;;
+        255) echo "exit status 255" ;;
+        8|127|1[6-9][0-9]|2[0-9][0-9]) echo refused ;;
+        *) echo "exit status $status" ;;
+    esac
+}
+
+# Try each further argument between the options in $1 and the output in $2. The
+# first one should be valid.
+try_options(){
+    try_input=$1
+    try_output=$2
+    shift 2
+    try_dir=$target_dir/
+    for try_opts in "$@"; do
+        try_label=$try_opts
+        while [ "$try_label" != "${try_label#*"$try_dir"}" ]; do
+            try_label=${try_label%%"$try_dir"*}${try_label#*"$try_dir"}
+        done
+        printf "%s: %s\n" "$try_label" "$(try $try_input $try_opts $try_output)"
+    done
+}
+
+# Encrypt the first bytes of a file as in SAMPLE-AES, which no muxer writes, and
+# compare the packets of an HLS playlist of it with the source.
+# Usage: sample_aes source bytes mux_options "offset size count distance"...
+# with one argument per frame, for the parts to encrypt.
+sample_aes(){
+    output_dir || return
+    segment=encrypted.${1##*.}
+    dd if="$1" of="$filesdir/plain" bs="$2" count=1 2>/dev/null &&
+        cp "$filesdir/plain" "$filesdir/$segment" || return
+    mux_opts=$3
+    shift 3
+
+    for frame in "$@"; do
+        set -- $frame
+        n=0
+        while [ $n -lt $3 ]; do
+            dd if="$filesdir/plain" bs=1 skip=$(($1 + n * $4)) count=$2 2>/dev/null || return
+            n=$((n + 1))
+        done > "$filesdir/clear"
+        ffmpeg -f data -i "$target_dir/clear" -map 0 -c copy -f data \
+            -encryption_key 30313233343536373839616263646566 \
+            -encryption_iv 000102030405060708090a0b0c0d0e0f -y "crypto:$target_dir/cipher" || return
+        n=0
+        while [ $n -lt $3 ]; do
+            dd if="$filesdir/cipher" bs=1 skip=$((n * $2)) count=$2 2>/dev/null |
+                dd of="$filesdir/$segment" bs=1 seek=$(($1 + n * $4)) conv=notrunc 2>/dev/null || return
+            n=$((n + 1))
+        done
+    done
+
+    if [ -n "$mux_opts" ]; then
+        ffmpeg -i "$target_dir/plain" -c copy $mux_opts "$target_dir/plain.ts" &&
+            ffmpeg -i "$target_dir/$segment" -c copy $mux_opts "$target_dir/encrypted.ts" &&
+            mv "$filesdir/plain.ts" "$filesdir/plain" || return
+        segment=encrypted.ts
+    fi
+
+    printf "0123456789abcdef" > "$filesdir/key"
+    {
+        printf "%s\n" "#EXTM3U" "#EXT-X-TARGETDURATION:1" \
+            "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key\",IV=0x000102030405060708090a0b0c0d0e0f"
+        # the demuxer reads ahead, so the segment is repeated
+        n=0
+        while [ $n -lt 40 ]; do
+            printf "%s\n" "#EXTINF:1," $segment
+            n=$((n + 1))
+        done
+        echo "#EXT-X-ENDLIST"
+    } > "$filesdir/list.m3u8"
+    same_packets "-i $target_dir/plain -frames:0 2" \
+        "-allowed_extensions ALL -i $target_dir/list.m3u8 -frames:0 2"
 }
 
 # Disable globbing: command arguments may contain globbing characters and
@@ -949,6 +1203,7 @@ if test $err = 0; then
     if test $keep -lt 2; then
         set +f
         rm -f "$outfile" "$errfile" "$cmpfile" $cleanfiles
+        test -z "$cleandir" || rm -rf "$cleandir"
     fi
 elif test $gen = "no"; then
     echo "Test $test failed. Look at $errfile for details."

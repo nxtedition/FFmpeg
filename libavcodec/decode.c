@@ -85,6 +85,12 @@ typedef struct DecodeContext {
      */
     int draining_started;
 
+    /**
+     * An audio frame has been decoded since the decoder was opened, so
+     * AVCodecInternal.skip_samples may no longer be the initial delay.
+     */
+    int audio_decoded;
+
     int64_t pts_correction_num_faulty_pts; /// Number of incorrect PTS values so far
     int64_t pts_correction_num_faulty_dts; /// Number of incorrect DTS values so far
     int64_t pts_correction_last_pts;       /// PTS of the last frame
@@ -329,6 +335,16 @@ static int discard_samples(AVCodecContext *avctx, AVFrame *frame, int64_t *disca
     uint8_t skip_reason = 0;
     uint8_t discard_reason = 0;
 
+    /* A leading skip can span frames decoded by different workers. */
+    if (avci->is_frame_mt)
+        return 0;
+
+    /* Use the packet's decoder settings, keeping the skip on the parent. */
+    if (avci->frame_decoder)
+        avctx = avci->frame_decoder;
+
+    decode_ctx(avci)->audio_decoded = 1;
+
     side = av_frame_get_side_data(frame, AV_FRAME_DATA_SKIP_SAMPLES);
     if (side && side->size >= 10) {
         int skip_samples = AV_RL32(side->data);
@@ -485,8 +501,22 @@ static inline int decode_simple_internal(AVCodecContext *avctx, AVFrame *frame, 
             if (skip && size >= 10)
                 AV_WL32(skip, 0);
             /* A delayed frame may belong to an earlier packet. */
-            if (!(codec->p.capabilities & AV_CODEC_CAP_DELAY))
+            if (!(codec->p.capabilities & AV_CODEC_CAP_DELAY)) {
+                uint32_t discard = AV_RL32(sd->data + 4);
+                /* The samples of the packet after this frame, if the codec
+                 * has a duration for a number of bytes. */
+                int left = av_get_audio_frame_duration(avctx, pkt->size - consumed);
+
                 AV_WL32(sd->data + 4, 0);
+                /* This frame loses the end discard that the next ones cannot hold. */
+                if (skip && size >= 10 && left > 0 && discard > left &&
+                    discard - left <= frame->nb_samples &&
+                    frame->sample_rate == avctx->sample_rate &&
+                    av_get_audio_frame_duration(avctx, pkt->size) == left + frame->nb_samples) {
+                    AV_WL32(sd->data + 4, discard - left);
+                    AV_WL32(skip + 4, left);
+                }
+            }
         }
         ret =  !got_frame ? AVERROR(EAGAIN)
                           : discard_samples(avctx, frame, discarded_samples);
@@ -532,9 +562,12 @@ static inline int decode_simple_internal(AVCodecContext *avctx, AVFrame *frame, 
     if (consumed >= pkt->size || ret < 0) {
         av_packet_unref(pkt);
     } else {
-        /* A shrinking packet bounds the work of receiving skipped frames. */
-        if (consumed > 0)
+        /* A shrinking packet bounds the work of receiving skipped frames.
+         * A decoder reset applies only before the first frame in the packet. */
+        if (consumed > 0) {
             *discarded_samples = 0;
+            pkt->flags &= ~AV_PKT_FLAG_DECODER_RESET;
+        }
         pkt->data                += consumed;
         pkt->size                -= consumed;
         pkt->pts                  = AV_NOPTS_VALUE;
@@ -695,9 +728,17 @@ static int decode_receive_frame_internal(AVCodecContext *avctx, AVFrame *frame,
     DecodeContext     *dc = decode_ctx(avci);
     int ret, ok;
 
-    if (avctx->active_thread_type & FF_THREAD_FRAME)
-        ret = ff_thread_receive_frame(avctx, frame, flags);
-    else
+    if (avctx->active_thread_type & FF_THREAD_FRAME) {
+        int64_t discarded_samples = 0;
+
+        while ((ret = ff_thread_receive_frame(avctx, frame, flags)) >= 0 &&
+               avctx->codec_type == AVMEDIA_TYPE_AUDIO) {
+            ret = discard_samples(avctx, frame, &discarded_samples);
+            if (ret != AVERROR(EAGAIN))
+                break;
+            av_frame_unref(frame);
+        }
+    } else
         ret = ff_decode_receive_frame_internal(avctx, frame);
 
     /* preserve ret */
@@ -2448,6 +2489,11 @@ av_cold void ff_decode_flush_buffers(AVCodecContext *avctx)
 
     dc->nb_draining_errors = 0;
     dc->draining_started   = 0;
+
+    /* Preserve the pending skip before the first frame so a startup flush
+     * keeps the initial delay. */
+    if (dc->audio_decoded)
+        avci->skip_samples = 0;
 
 #if CONFIG_LIBLCEVC_DEC
     if (!avci->is_frame_mt)

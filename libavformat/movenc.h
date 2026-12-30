@@ -59,6 +59,7 @@ typedef struct MOVIentry {
 #define MOV_SYNC_SAMPLE         0x0001
 #define MOV_PARTIAL_SYNC_SAMPLE 0x0002
 #define MOV_DISPOSABLE_SAMPLE   0x0004
+#define MOV_END_TRUN            0x0008
     uint32_t     flags;
     AVProducerReferenceTime prft;
 } MOVIentry;
@@ -97,6 +98,11 @@ typedef struct MOVFragmentBounds {
     int64_t end;
 } MOVFragmentBounds;
 
+typedef struct MOVGap {
+    int64_t dts;       ///< end of the sample before the gap
+    int64_t duration;
+} MOVGap;
+
 typedef struct MOVTrack {
     int         mode;
     int         entry_version;
@@ -104,6 +110,9 @@ typedef struct MOVTrack {
     unsigned    timescale;
     uint64_t    time;
     int64_t     track_duration;
+    int64_t     last_duration; ///< last known sample duration, for packets without one
+    int         roll_history[32]; ///< durations of the Opus samples before the fragment, 0 if none
+    int64_t     end_duration;  ///< duration of the last sample in track_duration, or 0 if unknown
     MOVFragmentBounds *fragment_bounds;
     int         last_sample_is_subtitle_end;
 
@@ -112,8 +121,9 @@ typedef struct MOVTrack {
     int         last_stsd_index;
     uint8_t     **extradata;
     int         *extradata_size;
+    struct AVVorbisParseContext *vorbis_parse;
 
-    long        sample_count;
+    int64_t     sample_count;
     long        sample_size;
     long        chunkCount;
     int         has_keyframes;
@@ -146,11 +156,21 @@ typedef struct MOVTrack {
     int64_t     start_cts;
     int64_t     end_pts;
     int64_t     elst_end_pts;
+    int64_t     start_pts;     ///< earliest presentation time, after the leading skip
+    int64_t     edit_start;    ///< presentation start of the first sample
+    int64_t     edit_duration; ///< presented duration, in movie ticks, or 0
+    int64_t     priming;       ///< leading samples to skip, cut by the edit list
+    MOVGap      *gaps;         ///< audio gaps to write as empty edits
+    int         nb_gaps;
+    int64_t     gaps_duration; ///< sum of the gaps so far
+    int         frag_gap;      ///< a gap precedes the current fragment
+    int         gaps_removed;  ///< the sample timestamps no longer have the gaps
     int         end_reliable;
+    int         end_trimmed; ///< trailing discard fixes the end independently of the next DTS
     int64_t     dts_shift;
-    int64_t     start_delay; ///< presentation delay kept in the composition offsets
     int         dts_shift_final; ///< dts_shift covers the leading pictures
     int         has_editlist; ///< track carries an edit list in the moov
+    int64_t     movie_origin; ///< presentation time the edit list puts at movie time zero
 
     int         hint_track;   ///< the track that hints this track, -1 if no hint track is set
     int         nb_src_track;
@@ -186,8 +206,6 @@ typedef struct MOVTrack {
         int     slices;
     } vc1_info;
 
-    void       *eac3_priv;
-
     MOVMuxCencContext cenc;
 
     uint32_t palette[AVPALETTE_COUNT];
@@ -211,6 +229,7 @@ typedef struct MOVTrack {
 typedef enum {
     MOV_ENC_NONE = 0,
     MOV_ENC_CENC_AES_CTR,
+    MOV_ENC_CENC_AES_CBC,
 } MOVEncryptionScheme;
 
 typedef enum {
@@ -239,8 +258,10 @@ typedef struct MOVMuxContext {
     int iods_video_profile;
     int iods_audio_profile;
 
+    int64_t movie_start; ///< start shared by the tracks of the sample tables, not written
     int moov_written;
     int flush_error;
+    int writing_trailer;
     int64_t *moov_end; ///< Optional caller-owned offset of the end of the initial moov.
     int64_t moov_file_offset; ///< File offset when staging a moov in a buffer.
     int fragments;
@@ -249,7 +270,6 @@ typedef struct MOVMuxContext {
     int max_fragment_size;
     int ism_lookahead;
     AVIOContext *mdat_buf;
-    int first_trun;
 
     int video_track_timescale;
 
@@ -267,14 +287,17 @@ typedef struct MOVMuxContext {
     float gamma;
 
     int frag_interleave;
-    int missing_duration_warned;
 
+    MOVEncryptionVersion cenc_version;
+    int use_saiz_versions;
     char *encryption_scheme_str;
     MOVEncryptionScheme encryption_scheme;
     uint8_t *encryption_key;
     int encryption_key_len;
     uint8_t *encryption_kid;
     int encryption_kid_len;
+    uint8_t *encryption_iv;
+    int encryption_iv_len;
 
     int use_stream_ids_as_track_ids;
     int track_ids_ok;
@@ -321,6 +344,10 @@ int ff_mov_write_packet(AVFormatContext *s, AVPacket *pkt);
 /* The caller owns bounds and keeps it alive until the child is finalized. */
 void ff_mov_set_audio_fragment_bounds(AVFormatContext *s, int stream_index,
                                        MOVFragmentBounds *bounds);
+
+/* Whether a packet with this dts, in the stream time base, follows an audio
+ * gap: the muxer then writes the fragment in progress before the packet. */
+int ff_mov_gap_starts_fragment(AVFormatContext *s, int stream_index, int64_t dts);
 
 int ff_mov_set_fragment_end_hint(AVFormatContext *s, int stream_index,
                                  const AVPacket *pkt, AVRational src_time_base,

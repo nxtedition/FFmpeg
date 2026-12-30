@@ -54,7 +54,7 @@ TESTPROGS = colorspace                                                  \
             rational64                                                  \
             swscale                                                     \
             sws_ops                                                     \
-            sws_ops_aarch64                                             \
+            sws_uops_aarch64                                            \
             unscaled_threaded                                           \
 
 DEVPROGS = uops_macros_gen                                              \

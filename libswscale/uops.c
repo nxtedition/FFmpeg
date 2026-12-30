@@ -18,12 +18,9 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-#include <float.h>
-#include <math.h>
 #include <stdbool.h>
 
 #include "libavutil/avassert.h"
-#include "libavutil/intmath.h"
 #include "libavutil/mem.h"
 #include "libavutil/refstruct.h"
 
@@ -67,7 +64,6 @@ void ff_sws_uop_name(const SwsUOp *op, char buf[SWS_UOP_NAME_MAX])
     switch (op->uop) {
     case SWS_UOP_READ_PLANAR_FH:
     case SWS_UOP_READ_PLANAR_FV:
-    case SWS_UOP_READ_PLANAR_FV_FMA:
         av_bprintf(&bp, "_%s", ff_sws_pixel_type_name(par->filter.type));
         break;
     case SWS_UOP_RW_SHUFFLE:
@@ -93,6 +89,19 @@ void ff_sws_uop_name(const SwsUOp *op, char buf[SWS_UOP_NAME_MAX])
         for (int i = 0; i < 4 && par->pack.pattern[i]; i++)
             av_bprintf(&bp, "%x", par->pack.pattern[i]);
         break;
+    case SWS_UOP_ADD:
+    case SWS_UOP_MIN:
+    case SWS_UOP_MAX:
+        av_bprint_chars(&bp, '_', 1);
+        for (int i = 0; i < 4; i++) {
+            if (!SWS_COMP_TEST(op->mask, i))
+                continue;
+            if (par->vec4.indices[i] < 0)
+                av_bprint_chars(&bp, '0', 1);
+            else
+                av_bprint_chars(&bp, 'a' + par->vec4.indices[i], 1);
+        }
+        break;
     case SWS_UOP_CLEAR:
         av_bprint_chars(&bp, '_', 1);
         for (int i = 0; i < 4; i++) {
@@ -107,7 +116,6 @@ void ff_sws_uop_name(const SwsUOp *op, char buf[SWS_UOP_NAME_MAX])
         }
         break;
     case SWS_UOP_LINEAR:
-    case SWS_UOP_LINEAR_FMA:
         for (int i = 0; i < 4; i++) {
             if (!SWS_COMP_TEST(op->mask, i))
                 continue;
@@ -117,8 +125,6 @@ void ff_sws_uop_name(const SwsUOp *op, char buf[SWS_UOP_NAME_MAX])
                     av_bprint_chars(&bp, '1', 1);
                 else if (par->lin.zero & SWS_MASK(i, j))
                     av_bprint_chars(&bp, '0', 1);
-                else if (par->lin.exact & SWS_MASK(i, j))
-                    av_bprint_chars(&bp, 'X', 1);
                 else
                     av_bprint_chars(&bp, 'x', 1);
             }
@@ -148,7 +154,6 @@ static void uop_uninit(SwsUOp *uop)
         break;
     case SWS_UOP_READ_PLANAR_FH:
     case SWS_UOP_READ_PLANAR_FV:
-    case SWS_UOP_READ_PLANAR_FV_FMA:
         av_refstruct_unref(&uop->data.kernel);
         break;
     case SWS_UOP_LUT_3D:
@@ -226,7 +231,7 @@ int ff_sws_dither_height(const SwsDitherUOp *dither)
 /* Conditionally promotes a pixel type to integer only if allowed by the flags */
 static SwsPixelType pixel_type_to_int(SwsUOpFlags flags, const SwsPixelType type)
 {
-    if (!(flags & SWS_UOP_FLAG_PUNNING))
+    if (!(flags & SWS_UOP_FLAG_PUN_FLOAT))
         return type;
 
     switch (ff_sws_pixel_type_size(type)) {
@@ -240,54 +245,21 @@ static SwsPixelType pixel_type_to_int(SwsUOpFlags flags, const SwsPixelType type
     return SWS_PIXEL_NONE;
 }
 
-static int significant_bits_f32(float f)
+static int set_vec4_val(SwsUOp *uop, AVRational64 v, int *packed_i)
 {
-    int exp;
-    const uint32_t mant = ldexpf(frexpf(fabsf(f), &exp), FLT_MANT_DIG);
-    return mant ? FLT_MANT_DIG - ff_ctz(mant) : 0;
-}
+    const SwsPixelType type = uop->type;
+    const SwsPixel px = ff_sws_pixel_from_q64(type, v);
+    if (v.num == 0)
+        return -1;
 
-static bool exact_prod(SwsPixel coef, const SwsOpPad *input)
-{
-    if (ff_sws_pixel_type_is_int(input->type))
-        return true;
-
-    switch (input->type) {
-    case SWS_PIXEL_F32: {
-        const int bits = significant_bits_f32(coef.f32);
-        if (bits <= 1)
-            return true; /* power of two */
-        if (!(input->flags & SWS_COMP_EXACT) || input->min.den != 1 || input->max.den != 1)
-            return false; /* not only integers, or unknown bounds */
-
-        const uint64_t lo = FFABS64U(input->min.num), hi = FFABS64U(input->max.num);
-        const uint64_t max = FFMAX(lo, hi);
-        if (max >= 1ULL << FLT_MANT_DIG)
-            return false;
-        return bits + (max ? av_log2(max) + 1 : 0) <= FLT_MANT_DIG;
-    }
+    for (int j = 0; j < *packed_i; j++) {
+        if (uop->data.vec4[j].u32 == px.u32)
+            return j;
     }
 
-    av_unreachable("Invalid pixel type!");
-    return false;
-}
-
-static bool check_filter_fma(SwsContext *ctx, SwsUOpFlags flags, const SwsOp *op)
-{
-    if (!(flags & SWS_UOP_FLAG_FMA))
-        return false;
-    if (!(ctx->flags & SWS_BITEXACT))
-        return true;
-    if (!ff_sws_pixel_type_is_int(op->rw.type))
-        return false;
-
-    const int bits = ff_sws_pixel_type_size(op->rw.type) * 8;
-    const uint64_t max_val = UINT64_MAX >> (64 - bits);
-
-    /* Maximum value representable losslessly as float. Note that this is
-     * currently true only for U8, but that may change if we ever update the
-     * value of SWS_FILTER_SCALE. */
-    return max_val * SWS_FILTER_SCALE <= (1 << 22);
+    const int idx = (*packed_i)++;
+    uop->data.vec4[idx] = px;
+    return idx;
 }
 
 static int translate_rw_op(SwsContext *ctx, SwsUOpList *ops, SwsUOpFlags flags,
@@ -308,13 +280,19 @@ static int translate_rw_op(SwsContext *ctx, SwsUOpList *ops, SwsUOpFlags flags,
         if (op->op == SWS_OP_WRITE || op->rw.frac || op->rw.mode != SWS_RW_PLANAR)
             return AVERROR(ENOTSUP);
         uop.par.filter.type = op->rw.filter.type;
-        uop.data.kernel = av_refstruct_ref(op->rw.filter.kernel);
         if (op->rw.filter.op == SWS_OP_FILTER_H) {
             uop.uop = SWS_UOP_READ_PLANAR_FH;
-        } else if (check_filter_fma(ctx, flags, op)) {
-            uop.uop = SWS_UOP_READ_PLANAR_FV_FMA;
         } else {
             uop.uop = SWS_UOP_READ_PLANAR_FV;
+        }
+
+        /* Skip generation of filter data if the caller doesn't need it,
+         * since this can be quite expensive */
+        if (!(flags & SWS_UOP_FLAG_NO_DATA)) {
+            int ret = ff_sws_filter_generate(ctx, op->rw.filter.kernel);
+            if (ret < 0)
+                return ret;
+            uop.data.kernel = av_refstruct_ref(op->rw.filter.kernel);
         }
     } else if (op->rw.mode == SWS_RW_PACKED && op->rw.elems > 1) {
         if (op->rw.frac)
@@ -456,15 +434,15 @@ static int translate_dither_op(SwsUOpList *ops, SwsUOpFlags flags, const SwsOp *
         .par.dither.size_log2 = op->dither.size_log2,
     };
 
-    if ((flags & SWS_UOP_FLAG_ADD) && op->dither.size_log2 == 0) {
+    if (op->dither.size_log2 == 0) {
         /* Constant offset */
-        const SwsPixel val = ff_sws_pixel_from_q64(uop.type, op->dither.matrix[0]);
         uop.uop = SWS_UOP_ADD;
+        int packed_i = 0;
         for (int i = 0; i < 4; i++) {
             if (!SWS_OP_NEEDED(op, i) || op->dither.y_offset[i] < 0)
                 continue;
             uop.mask |= SWS_COMP(i);
-            uop.data.vec4[i] = val;
+            uop.par.vec4.indices[i] = set_vec4_val(&uop, op->dither.matrix[0], &packed_i);
         }
 
         return ff_sws_uop_list_append(ops, &uop);
@@ -478,6 +456,9 @@ static int translate_dither_op(SwsUOpList *ops, SwsUOpFlags flags, const SwsOp *
         uop.mask |= SWS_COMP(i);
         uop.par.dither.y_offset[i] = off;
     }
+
+    if (flags & SWS_UOP_FLAG_NO_DATA)
+        return ff_sws_uop_list_append(ops, &uop);
 
     /* Allocate extra rows to allow over-reading for row offsets. Note that
      * y_offset is currently never larger than 5, so the extra space needed
@@ -496,9 +477,7 @@ static int translate_dither_op(SwsUOpList *ops, SwsUOpFlags flags, const SwsOp *
     return ff_sws_uop_list_append(ops, &uop);
 }
 
-static int translate_linear_op(SwsContext *ctx, SwsUOpList *ops,
-                               SwsUOpFlags flags, const SwsOp *op,
-                               const SwsOpPad inputs[4])
+static int translate_linear_op(SwsUOpList *ops, const SwsOp *op)
 {
     SwsUOp uop = {
         .type = ff_sws_op_input_type(op),
@@ -507,8 +486,6 @@ static int translate_linear_op(SwsContext *ctx, SwsUOpList *ops,
 
     const SwsPixel one = ff_sws_pixel_from_q64(uop.type, (AVRational64) {1, 1});
     const uint32_t mask = ff_sws_linear_mask(&op->lin);
-    const bool bitexact = ctx->flags & SWS_BITEXACT;
-    uint32_t exact = 0;
 
     for (int i = 0; i < 4; i++) {
         if (!SWS_OP_NEEDED(op, i) || !(mask & SWS_MASK_ROW(i))) {
@@ -518,7 +495,6 @@ static int translate_linear_op(SwsContext *ctx, SwsUOpList *ops,
             continue;
         }
         uop.mask |= SWS_COMP(i);
-        bool nonzero = (op->lin.m[i][4].num != 0);
         for (int j = 0; j < 5; j++) {
             const AVRational64 k = op->lin.m[i][j];
             const SwsPixel px = ff_sws_pixel_from_q64(uop.type, k);
@@ -527,24 +503,14 @@ static int translate_linear_op(SwsContext *ctx, SwsUOpList *ops,
                 uop.par.lin.zero |= SWS_MASK(i, j);
             else if (j < 4 && k.num == k.den)
                 uop.par.lin.one |= SWS_MASK(i, j);
-            else if (j < 4 && nonzero && (!bitexact || exact_prod(px, &inputs[j])))
-                exact |= SWS_MASK(i, j);
-            if (k.num != 0)
-                nonzero = true;
         }
-    }
-
-    if ((flags & SWS_UOP_FLAG_FMA) && !ff_sws_pixel_type_is_int(uop.type)) {
-        /* multiplication by 1 and 0 are always exact by definition */
-        uop.uop = SWS_UOP_LINEAR_FMA;
-        uop.par.lin.exact = exact | uop.par.lin.zero | uop.par.lin.one;
     }
 
     return ff_sws_uop_list_append(ops, &uop);
 }
 
 static int translate_op(SwsContext *ctx, SwsUOpList *uops, SwsUOpFlags flags,
-                        const SwsOp *op, const SwsOpPad inputs[4])
+                        const SwsOp *op)
 {
     switch (op->op) {
     case SWS_OP_FILTER_H:
@@ -558,7 +524,7 @@ static int translate_op(SwsContext *ctx, SwsUOpList *uops, SwsUOpFlags flags,
     case SWS_OP_DITHER:
         return translate_dither_op(uops, flags, op);
     case SWS_OP_LINEAR:
-        return translate_linear_op(ctx, uops, flags, op, inputs);
+        return translate_linear_op(uops, op);
     default:
         break;
     }
@@ -616,14 +582,16 @@ static int translate_op(SwsContext *ctx, SwsUOpList *uops, SwsUOpFlags flags,
         uop.data.scalar = ff_sws_pixel_from_q64(uop.type, op->scale.factor);
         break;
     case SWS_OP_MIN:
-    case SWS_OP_MAX:
+    case SWS_OP_MAX: {
         uop.uop = op->op == SWS_OP_MIN ? SWS_UOP_MIN : SWS_UOP_MAX;
         uop.mask &= ff_sws_comp_mask_q4(op->clamp.limit);
+        int packed_i = 0;
         for (int i = 0; i < 4; i++) {
             if (SWS_COMP_TEST(uop.mask, i))
-                uop.data.vec4[i] = ff_sws_pixel_from_q64(uop.type, op->clamp.limit[i]);
+                uop.par.vec4.indices[i] = set_vec4_val(&uop, op->clamp.limit[i], &packed_i);
         }
         break;
+    }
     case SWS_OP_SWAP_BYTES:
         uop.uop = SWS_UOP_SWAP_BYTES;
         uop.type = pixel_type_to_int(flags, uop.type);
@@ -631,7 +599,8 @@ static int translate_op(SwsContext *ctx, SwsUOpList *uops, SwsUOpFlags flags,
     case SWS_OP_LUT_3D:
         uop.uop = SWS_UOP_LUT_3D;
         uop.par.lut3d.dynamic = op->lut3d.dynamic;
-        uop.data.lut3d = av_refstruct_ref_c(op->lut3d.lut);
+        if (!(flags & SWS_UOP_FLAG_NO_DATA))
+            uop.data.lut3d = av_refstruct_ref_c(op->lut3d.lut);
         break;
     default:
         return AVERROR(ENOTSUP);
@@ -644,7 +613,6 @@ static int translate_op(SwsContext *ctx, SwsUOpList *uops, SwsUOpFlags flags,
 int ff_sws_ops_translate(SwsContext *ctx, const SwsOpList *ops,
                          SwsUOpFlags flags, SwsUOpList *uops)
 {
-    const SwsOpPad *inputs = ops->inputs;
     for (int n = 0; n < ops->num_ops; n++) {
         const SwsOp *op = &ops->ops[n];
         for (int i = 0; i < 4; i++) {
@@ -655,10 +623,9 @@ int ff_sws_ops_translate(SwsContext *ctx, const SwsOpList *ops,
                 uops->pixel_size_max = pixel_size;
         }
 
-        int ret = translate_op(ctx, uops, flags, op, inputs);
+        int ret = translate_op(ctx, uops, flags, op);
         if (ret < 0)
             return ret;
-        inputs = op->outputs;
     }
 
     return ff_sws_uop_list_optimize(ctx, flags, uops);

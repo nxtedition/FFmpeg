@@ -178,6 +178,7 @@ extern const FFFilter ff_asrc_sine;
 extern const FFFilter ff_asink_anullsink;
 
 extern const FFFilter ff_vf_addroi;
+extern const FFFilter ff_vf_alphableed;
 extern const FFFilter ff_vf_alphaextract;
 extern const FFFilter ff_vf_alphamerge;
 extern const FFFilter ff_vf_amplify;
@@ -406,6 +407,7 @@ extern const FFFilter ff_vf_overlay_cuda;
 extern const FFFilter ff_vf_owdenoise;
 extern const FFFilter ff_vf_pad;
 extern const FFFilter ff_vf_pad_cuda;
+extern const FFFilter ff_vf_pad_d3d12;
 extern const FFFilter ff_vf_pad_opencl;
 extern const FFFilter ff_vf_palettegen;
 extern const FFFilter ff_vf_paletteuse;

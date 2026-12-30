@@ -1386,7 +1386,7 @@ static int load_input_picture(MPVMainEncContext *const m, const AVFrame *pic_arg
             pic_arg->linesize[1] != s->c.uvlinesize ||
             pic_arg->linesize[2] != s->c.uvlinesize)
             direct = 0;
-        if ((s->c.width & 15) || (s->c.height & 15))
+        if ((s->c.width & 15) || s->c.height != 16 * s->c.mb_height)
             direct = 0;
         if (((intptr_t)(pic_arg->data[0])) & (STRIDE_ALIGN-1))
             direct = 0;
@@ -1439,7 +1439,7 @@ static int load_input_picture(MPVMainEncContext *const m, const AVFrame *pic_arg
                         src += src_stride;
                     }
                 }
-                if ((s->c.width & 15) || (s->c.height & (vpad-1))) {
+                if ((s->c.width & 15) || s->c.height != 16 * s->c.mb_height) {
                     s->mpvencdsp.draw_edges(dst, dst_stride,
                                             w, h,
                                             16 >> h_shift,
@@ -1581,12 +1581,14 @@ static int estimate_best_b_count(MPVMainEncContext *const m)
                                        m->tmp_frames[i]->linesize[1],
                                        pre_input->data[1],
                                        pre_input->linesize[1],
-                                       width >> 1, height >> 1);
+                                       AV_CEIL_RSHIFT(width,  1),
+                                       AV_CEIL_RSHIFT(height, 1));
             s->mpvencdsp.shrink[scale](m->tmp_frames[i]->data[2],
                                        m->tmp_frames[i]->linesize[2],
                                        pre_input->data[2],
                                        pre_input->linesize[2],
-                                       width >> 1, height >> 1);
+                                       AV_CEIL_RSHIFT(width,  1),
+                                       AV_CEIL_RSHIFT(height, 1));
         }
     }
 
@@ -1606,7 +1608,9 @@ static int estimate_best_b_count(MPVMainEncContext *const m)
         c->width        = width;
         c->height       = height;
         c->flags        = AV_CODEC_FLAG_QSCALE | AV_CODEC_FLAG_PSNR;
-        c->flags       |= s->c.avctx->flags & AV_CODEC_FLAG_QPEL;
+        c->flags       |= s->c.avctx->flags & (AV_CODEC_FLAG_QPEL |
+                                                AV_CODEC_FLAG_BITEXACT);
+        c->dct_algo     = s->c.avctx->dct_algo;
         c->mb_decision  = s->c.avctx->mb_decision;
         c->me_cmp       = s->c.avctx->me_cmp;
         c->mb_cmp       = s->c.avctx->mb_cmp;
@@ -1614,6 +1618,8 @@ static int estimate_best_b_count(MPVMainEncContext *const m)
         c->pix_fmt      = AV_PIX_FMT_YUV420P;
         c->time_base    = s->c.avctx->time_base;
         c->max_b_frames = m->max_b_frames;
+        if (s->c.codec_id == AV_CODEC_ID_MPEG4)
+            c->level = s->c.avctx->level;
 
         ret = avcodec_open2(c, s->c.avctx->codec, NULL);
         if (ret < 0)
@@ -1631,8 +1637,9 @@ static int estimate_best_b_count(MPVMainEncContext *const m)
 
         //rd += (out_size * lambda2) >> FF_LAMBDA_SHIFT;
 
-        for (int i = 0; i < m->max_b_frames + 1; i++) {
-            int is_p = i % (j + 1) == j || i == m->max_b_frames;
+        for (int i = 0; i < m->max_b_frames + 1 && m->input_picture[i]; i++) {
+            int is_p = i % (j + 1) == j || i == m->max_b_frames ||
+                       !m->input_picture[i + 1];
 
             m->tmp_frames[i + 1]->pict_type = is_p ?
                                      AV_PICTURE_TYPE_P : AV_PICTURE_TYPE_B;

@@ -21,15 +21,26 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include "config_components.h"
 #include "amr.h"
 #include "avformat.h"
+#include "avio_internal.h"
 #include "avlanguage.h"
 #include "demux.h"
 #include "internal.h"
 #include "isom.h"
+#include "libavcodec/ac3_parser_internal.h"
+#include "libavcodec/dca.h"
+#include "libavcodec/flac.h"
+#include "libavcodec/g723_1.h"
 #include "libavcodec/mpeg4audio.h"
 #include "libavcodec/mpegaudiodata.h"
+#include "libavcodec/opus/parse.h"
+#include "libavcodec/vorbis_parser.h"
+#include "libavcodec/xiph.h"
 #include "libavutil/channel_layout.h"
+#include "libavutil/intreadwrite.h"
+#include "libavutil/mathematics.h"
 #include "libavutil/mem.h"
 
 /* http://www.mp4ra.org */
@@ -383,7 +394,11 @@ int ff_mp4_read_dec_config_descr(void *logctx, AVStream *st, AVIOContext *pb)
                                                 st->codecpar->extradata_size, 1, logctx);
             if (ret < 0)
                 return ret;
-            if (cfg.channels != st->codecpar->ch_layout.nb_channels) {
+            if (cfg.ps == 1)
+                cfg.channels = 2;
+            /* For an unresolved PCE, retain a layout but not a bare count. */
+            if ((cfg.channels > 0 || st->codecpar->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) &&
+                cfg.channels != st->codecpar->ch_layout.nb_channels) {
                 av_channel_layout_uninit(&st->codecpar->ch_layout);
                 st->codecpar->ch_layout.order = AV_CHANNEL_ORDER_UNSPEC;
                 st->codecpar->ch_layout.nb_channels = cfg.channels;
@@ -406,7 +421,7 @@ int ff_mp4_read_dec_config_descr(void *logctx, AVStream *st, AVIOContext *pb)
             case AOT_ER_AAC_LD:
             case AOT_ER_AAC_ELD:
             case AOT_USAC:
-                st->codecpar->frame_size = cfg.frame_length;
+                st->codecpar->frame_size = ff_mpeg4audio_frame_length(&cfg);
                 break;
             case AOT_L1:
             case AOT_L2:
@@ -467,6 +482,58 @@ int ff_amr_check_frame_block(enum AVCodecID codec_id,
     return size ? AVERROR_PATCHWELCOME : 0;
 }
 
+static int is_flac_streaminfo(const uint8_t *header)
+{
+    int type, size;
+
+    flac_parse_block_header(header, NULL, &type, &size);
+    return type == FLAC_METADATA_TYPE_STREAMINFO && size == FLAC_STREAMINFO_SIZE;
+}
+
+const uint8_t *ff_isom_flac_streaminfo(const uint8_t *data, int64_t size)
+{
+    if (!data || size < FLAC_STREAMINFO_SIZE)
+        return NULL;
+    if (memcmp(data, "fLaC", 4))
+        return size == FLAC_STREAMINFO_SIZE ? data : NULL;
+    if (size < 8 + FLAC_STREAMINFO_SIZE || !is_flac_streaminfo(data + 4))
+        return NULL;
+    return data + 8;
+}
+
+int ff_isom_read_dfla(void *logctx, AVCodecParameters *par, AVIOContext *pb, int64_t size)
+{
+    uint8_t header[8];
+    int ret;
+
+    if (size < 8 + FLAC_STREAMINFO_SIZE)
+        return AVERROR_INVALIDDATA;
+    if ((ret = ffio_read_size(pb, header, sizeof(header))) < 0)
+        return ret;
+    if (header[0] || !is_flac_streaminfo(header + 4)) {
+        av_log(logctx, AV_LOG_ERROR, "Invalid FLAC configuration box\n");
+        return AVERROR_INVALIDDATA;
+    }
+    if ((ret = ff_get_extradata(logctx, par, pb, FLAC_STREAMINFO_SIZE)) < 0)
+        return ret;
+    if (!(header[4] & 0x80))
+        av_log(logctx, AV_LOG_WARNING, "non-STREAMINFO FLACMetadataBlock(s) ignored\n");
+    return 0;
+}
+
+int ff_isom_write_dfla(AVIOContext *pb, const uint8_t *streaminfo)
+{
+    const int size = FLAC_STREAMINFO_SIZE;
+
+    avio_wb32(pb, 16 + size);
+    avio_wl32(pb, MKTAG('d', 'f', 'L', 'a'));
+    avio_wb32(pb, 0); /* version and flags */
+    avio_w8(pb, 0x80 | FLAC_METADATA_TYPE_STREAMINFO); /* last metadata block */
+    avio_wb24(pb, size);
+    avio_write(pb, streaminfo, size);
+    return 16 + size;
+}
+
 typedef struct MovChannelLayout {
     int64_t  channel_layout;
     uint32_t layout_tag;
@@ -486,7 +553,7 @@ static const MovChannelLayout mov_channel_layout[] = {
     { AV_CH_LAYOUT_5POINT0,                      (117<<16) | 5}, // kCAFChannelLayoutTag_MPEG_5_0_A
     { AV_CH_LAYOUT_5POINT1_BACK,                 (121<<16) | 6}, // kCAFChannelLayoutTag_MPEG_5_1_A
     { AV_CH_LAYOUT_5POINT1,                      (121<<16) | 6}, // kCAFChannelLayoutTag_MPEG_5_1_A
-    { AV_CH_LAYOUT_7POINT1,                      (128<<16) | 8}, // kCAFChannelLayoutTag_MPEG_7_1_C
+    { AV_CH_LAYOUT_7POINT1,                      (189<<16) | 8}, // kCAFChannelLayoutTag_WAVE_7_1
     { AV_CH_LAYOUT_7POINT1_WIDE,                 (126<<16) | 8}, // kCAFChannelLayoutTag_MPEG_7_1_A
     { AV_CH_LAYOUT_5POINT1_BACK|AV_CH_LAYOUT_STEREO_DOWNMIX, (130<<16) | 8}, // kCAFChannelLayoutTag_SMPTE_DTV
     { AV_CH_LAYOUT_2POINT1,                      (133<<16) | 3}, // kCAFChannelLayoutTag_DVD_4
@@ -537,3 +604,216 @@ const struct MP4TrackKindMapping ff_mov_track_kind_table[] = {
     { "urn:mpeg:dash:role:2011", dash_role_map },
     { 0, NULL }
 };
+
+#if CONFIG_MOV_DEMUXER || CONFIG_MOV_MUXER
+/* An audio sample entry may have only 16 bits for the sample rate.
+ * Prefer the full rate in its codec configuration when available. */
+int ff_mov_audio_sample_rate(const AVCodecParameters *par)
+{
+    const uint8_t *data = par->extradata;
+    int size = par->extradata_size;
+    unsigned rate = 0;
+
+    switch (par->codec_id) {
+    case AV_CODEC_ID_ALAC:
+        if (size >= 36)
+            rate = AV_RB32(data + 32);
+        break;
+    case AV_CODEC_ID_FLAC:
+        if (size == FLAC_STREAMINFO_SIZE)
+            rate = AV_RB24(data + 10) >> 4;
+        break;
+    case AV_CODEC_ID_VORBIS: {
+        const uint8_t *headers[3];
+        int sizes[3];
+
+        if (avpriv_split_xiph_headers(data, size, 30, headers, sizes) >= 0 &&
+            sizes[0] >= 30 && !memcmp(headers[0], "\x01vorbis", 7))
+            rate = AV_RL32(headers[0] + 12);
+        break;
+    }
+    }
+    return rate && rate <= INT_MAX ? rate : par->sample_rate;
+}
+
+/**
+ * @return the decoded length of a DTS packet from its core frame header, or
+ *         0 without one
+ */
+static int dts_packet_samples(int rate, const AVPacket *pkt)
+{
+    uint8_t hdr[DCA_CORE_FRAME_HEADER_SIZE + AV_INPUT_BUFFER_PADDING_SIZE] = { 0 };
+    DCACoreFrameHeader h;
+    int ret;
+
+    if (pkt->size < DCA_CORE_FRAME_HEADER_SIZE)
+        return 0;
+    ret = avpriv_dca_convert_bitstream(pkt->data, DCA_CORE_FRAME_HEADER_SIZE,
+                                       hdr, DCA_CORE_FRAME_HEADER_SIZE);
+    if (ret < 0 || avpriv_dca_parse_core_frame_header(&h, hdr, ret) < 0)
+        return 0;
+    // The decoder can output an extension such as X96 at another rate than
+    // the core's. A core at the stream rate is assumed to decode at it.
+    if (ff_dca_sample_rates[h.sr_code] != rate)
+        return 0;
+    return h.npcmblocks * DCA_PCMBLOCK_SAMPLES;
+}
+
+static int64_t amr_packet_samples(const AVCodecParameters *par, const AVPacket *pkt)
+{
+    int64_t samples = 0;
+    int frame_samples = par->codec_id == AV_CODEC_ID_AMR_NB ? 160 : 320;
+
+    for (int pos = 0; pos < pkt->size; ) {
+        int bytes = ff_amr_frame_size(par->codec_id, pkt->data[pos] >> 3);
+        if (!bytes || bytes > pkt->size - pos)
+            return 0;
+        pos += bytes;
+        samples += frame_samples;
+    }
+    return samples;
+}
+
+static int64_t eac3_packet_samples(const AVPacket *pkt)
+{
+    AC3HeaderInfo header, *hdr = &header;
+    int64_t samples = 0;
+
+    for (int pos = 0; pos < pkt->size; pos += header.frame_size) {
+        int remaining = pkt->size - pos;
+        int bits;
+
+        if (remaining < 7)
+            return 0;
+        bits = avpriv_ac3_parse_header(&hdr, pkt->data + pos, remaining);
+        if (bits < 0 || header.frame_size > remaining || bits > 8 * header.frame_size)
+            return 0;
+
+        /* Dependent substreams add channels at the same time position. */
+        if (header.frame_type != EAC3_FRAME_TYPE_DEPENDENT)
+            samples += header.num_blocks * AC3_BLOCK_SIZE;
+    }
+    return samples;
+}
+#endif
+
+static int flac_frame_samples(const uint8_t *buf, int size)
+{
+    int code, pos = 5;
+
+    if (size < 7)
+        return 0;
+    code = buf[2] >> 4;
+    if (code == 6 || code == 7) {
+        /* The block size follows the coded number. */
+        for (int i = 0x40; buf[4] & 0x80 && buf[4] & i; i >>= 1)
+            pos++;
+        if (pos + 2 > size)
+            return 0;
+        return (code == 6 ? buf[pos] : AV_RB16(buf + pos)) + 1;
+    }
+    if (code >= 8)
+        return 256 << (code - 8);
+    return code >= 2 ? 576 << (code - 2) : code ? 192 : 0;
+}
+
+static int64_t alac_frame_samples(const uint8_t *buf, int size,
+                                  const uint8_t *cookie, int cookie_size)
+{
+    uint32_t max;
+
+    if (size < 7 || cookie_size < 16)
+        return 0;
+    // The decoder rejects a frame longer than the default.
+    max = AV_RB32(cookie + 12);
+    // The element header can hold the length of a shorter frame.
+    return buf[2] & 0x10 ? FFMIN(AV_RB32(buf + 3) >> 1 | (buf[2] & 1U) << 31, max) : max;
+}
+
+static int64_t mov_codec_packet_samples(const AVCodecParameters *par, const AVPacket *pkt,
+                                        AVVorbisParseContext **vorbis)
+{
+    switch (par->codec_id) {
+#if CONFIG_MOV_DEMUXER || CONFIG_MOV_MUXER
+    case AV_CODEC_ID_AMR_NB:
+    case AV_CODEC_ID_AMR_WB:
+        return amr_packet_samples(par, pkt);
+    case AV_CODEC_ID_G723_1: {
+        int64_t channels = FFMAX(1, par->ch_layout.nb_channels);
+        int64_t samples = 0;
+
+        /* Speech, comfort noise and untransmitted frames differ in size. */
+        for (int pos = 0; pos < pkt->size; ) {
+            int64_t bytes = channels * frame_size[pkt->data[pos] & 3];
+            if (bytes > pkt->size - pos)
+                return 0;
+            pos += bytes;
+            samples += FRAME_LEN;
+        }
+        return samples;
+    }
+#endif
+#if CONFIG_MOV_DEMUXER || CONFIG_MOV_MUXER || CONFIG_CAF_DEMUXER
+    case AV_CODEC_ID_OPUS: {
+        int samples = ff_opus_packet_samples(pkt->data, pkt->size);
+        return samples > 0 ? av_rescale(samples, par->sample_rate, OPUS_TIMESTAMP_RATE) : 0;
+    }
+#endif
+    case AV_CODEC_ID_FLAC:
+        return flac_frame_samples(pkt->data, pkt->size);
+    case AV_CODEC_ID_ALAC:
+        return alac_frame_samples(pkt->data, pkt->size, par->extradata, par->extradata_size);
+#if CONFIG_MOV_DEMUXER || CONFIG_MOV_MUXER
+    case AV_CODEC_ID_EAC3:
+        return eac3_packet_samples(pkt);
+    case AV_CODEC_ID_DTS:
+        /* The frame size from ddts takes precedence over the core. */
+        return par->frame_size > 0 ? par->frame_size : dts_packet_samples(par->sample_rate, pkt);
+    case AV_CODEC_ID_VORBIS: {
+        int samples, flags = 0;
+
+        if (!vorbis || !*vorbis)
+            return 0;
+        samples = av_vorbis_parse_frame_flags(*vorbis, pkt->data, pkt->size, &flags);
+        /* In-band headers can replace the sample description's setup. */
+        if (flags & (VORBIS_FLAG_HEADER | VORBIS_FLAG_SETUP))
+            av_vorbis_parse_free(vorbis);
+        return samples;
+    }
+#endif
+    default:
+        return 0;
+    }
+}
+
+int ff_mov_packet_samples(AVCodecParameters *par, const AVPacket *pkt,
+                          AVVorbisParseContext **vorbis)
+{
+    const uint8_t *info;
+    int duration;
+
+    if (pkt) {
+        int64_t samples = mov_codec_packet_samples(par, pkt, vorbis);
+        if (samples > 0)
+            return samples <= INT_MAX ? samples : 0;
+    } else if (par->codec_id == AV_CODEC_ID_EAC3) {
+        /* MOV assembles six audio blocks per packet. */
+        return AC3_FRAME_SIZE;
+    } else if (par->codec_id == AV_CODEC_ID_ALAC && par->extradata_size >= 16) {
+        uint32_t samples = AV_RB32(par->extradata + 12);
+        return samples <= INT_MAX ? samples : 0;
+    } else if (par->codec_id == AV_CODEC_ID_FLAC &&
+               (info = ff_isom_flac_streaminfo(par->extradata, par->extradata_size))) {
+        /* The block size is fixed when the minimum equals the maximum. */
+        return AV_RB16(info) == AV_RB16(info + 2) ? AV_RB16(info) : 0;
+    }
+
+    /* A bitrate estimate is not a coded sample count for trimming. */
+    if (par->codec_id == AV_CODEC_ID_WMAV1 || par->codec_id == AV_CODEC_ID_WMAV2)
+        return FFMAX(par->frame_size, 0);
+
+    duration = av_get_audio_frame_duration2(par, pkt ? pkt->size : par->block_align);
+    if (!pkt && !duration && par->frame_size > 0)
+        return par->frame_size;
+    return duration;
+}
