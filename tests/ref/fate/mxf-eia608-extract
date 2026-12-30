@@ -1,0 +1,6 @@
+849a8bcbe03a7ecfb4e03d58d244ab57 *tests/data/fate/mxf-eia608-extract.mxf
+372781 tests/data/fate/mxf-eia608-extract.mxf
+#tb 0: 1001/30000
+#media_type 0: subtitle
+#codec_id 0: eia_608
+0,          2,          2,        1,       60, 0xbed1150f

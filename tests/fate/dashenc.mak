@@ -101,7 +101,7 @@ tests/data/dash_complete.mpd: TAG = GEN
 tests/data/dash_complete.mpd: ffmpeg$(PROGSSUF)$(EXESUF) tests/data/dash_mixed_0.mp4 | tests/data
 	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin -loglevel error -y \
 	-i $(TARGET_PATH)/tests/data/dash_mixed_0.mp4 -t 1.2 -c copy \
-	-f segment -segment_time 0.72 $(TARGET_PATH)/tests/data/dash_complete_%d.mp4
+	-f segment -segment_time 0.72 -reset_timestamps 1 $(TARGET_PATH)/tests/data/dash_complete_%d.mp4
 	$(Q)printf '%s\n' \
 	'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:full:2011" type="static" mediaPresentationDuration="PT1.7S" minBufferTime="PT0.5S">' \
 	'<Period><AdaptationSet mimeType="video/mp4"><Representation id="0" bandwidth="400000"><BaseURL>dash_complete_1.mp4</BaseURL></Representation></AdaptationSet></Period>' \
@@ -116,7 +116,7 @@ FATE_DASHENC_LAVFI-$(call ALLYES, $(DASH_VIDEO_COMPONENTS) SEGMENT_MUXER CRC_MUX
 fate-dash-complete-segments: tests/data/dash_complete.mpd
 fate-dash-complete-segments: CMD = crc -xerror -i $(TARGET_PATH)/tests/data/dash_complete.mpd -map 0 -c copy
 fate-dash-complete-segments: CMP = oneline
-fate-dash-complete-segments: REF = CRC=0x3869f5e7
+fate-dash-complete-segments: REF = CRC=0x926ff5e7
 
 tests/data/dash_one_range.mpd: TAG = GEN
 tests/data/dash_one_range.mpd: ffmpeg$(PROGSSUF)$(EXESUF) tests/data/dash_mixed_0.mp4 | tests/data
@@ -153,6 +153,31 @@ fate-dash-mpeg4-tag-fallback: CMD = ffmpeg -fflags +genpts -i $(TARGET_SAMPLES)/
 	$(TARGET_PATH)/tests/data/fate/dash-mpeg4-tag-fallback.mpd && \
 	probe -show_entries stream=codec_tag_string -of compact $(TARGET_PATH)/tests/data/fate/dash-mpeg4-tag-fallback-stream0.mp4 && \
 	probe -show_entries stream=codec_tag_string -of compact $(TARGET_PATH)/tests/data/fate/dash-mpeg4-tag-fallback-stream1.mp4
+
+# Both manifests must use the MP4 child muxer's Opus sample entry.
+FATE_DASHENC_FFPROBE_SAMPLES-$(call ALLYES, MOV_DEMUXER MP4_MUXER DASH_MUXER FILE_PROTOCOL) += fate-dash-opus-copy-tag
+fate-dash-opus-copy-tag: CLEANFILES = tests/data/fate/dash-opus-copy-tag.dir/*
+fate-dash-opus-copy-tag: CMD = mkdir -p tests/data/fate/dash-opus-copy-tag.dir && \
+    ffmpeg -i $(TARGET_SAMPLES)/mov/opus-timescale1000-full.mp4 -c copy -tag:a opus -y \
+        -f dash -dash_segment_type mp4 -hls_playlist 1 -init_seg_name init.mp4 \
+        $(TARGET_PATH)/tests/data/fate/dash-opus-copy-tag.dir/out.mpd && \
+    sed -n "s/.*codecs=\"\([^\"]*\)\".*/\1/p" tests/data/fate/dash-opus-copy-tag.dir/out.mpd && \
+    sed -n "s/.*CODECS=\"\([^\"]*\)\".*/\1/p" tests/data/fate/dash-opus-copy-tag.dir/master.m3u8 && \
+    probe -show_entries stream=codec_tag_string -of compact $(TARGET_PATH)/tests/data/fate/dash-opus-copy-tag.dir/init.mp4
+
+FATE_DASHENC_FFPROBE_SAMPLES-$(call ALLYES, MOV_DEMUXER MP4_MUXER DASH_MUXER FILE_PROTOCOL) += fate-dash-dovi-codecs
+fate-dash-dovi-codecs: CLEANFILES = tests/data/fate/dash-dovi-codecs.dir/*
+fate-dash-dovi-codecs: CMD = mkdir -p tests/data/fate/dash-dovi-codecs.dir && \
+    ffmpeg -i $(TARGET_SAMPLES)/mov/dovi-p5.mp4 -map 0:v -c copy -tag:v dvh1 -strict unofficial -f dash \
+        -y $(TARGET_PATH)/tests/data/fate/dash-dovi-codecs.dir/out.mpd && \
+    grep -o " codecs=\"[^\"]*\"" tests/data/fate/dash-dovi-codecs.dir/out.mpd
+
+FATE_DASHENC_LAVFI-$(call ALLYES, DASH_MUXER MP4_MUXER LAVFI_INDEV SINE_FILTER PCM_S16$(if $(filter yes,$(HAVE_BIGENDIAN)),BE,LE)_DECODER PCM_S16LE_ENCODER FILE_PROTOCOL) += fate-dash-unsupported-codec
+fate-dash-unsupported-codec: CLEANFILES = tests/data/fate/dash-unsupported-codec.dir/*
+fate-dash-unsupported-codec: CMD = mkdir -p tests/data/fate/dash-unsupported-codec.dir && \
+    ffmpeg -f lavfi -i sine=r=48000:d=0.1 -c:a pcm_s16le -f dash -dash_segment_type mp4 \
+        -y $(TARGET_PATH)/tests/data/fate/dash-unsupported-codec.dir/out.mpd 2>tests/data/fate/dash-unsupported-codec.dir/log; \
+    test $$? -ne 0 && grep -o "No codec string for .*" tests/data/fate/dash-unsupported-codec.dir/log
 
 FATE_FFMPEG += $(FATE_DASHENC_LAVFI-yes)
 FATE_FFMPEG_FFPROBE += $(FATE_DASHENC_FFPROBE-yes)

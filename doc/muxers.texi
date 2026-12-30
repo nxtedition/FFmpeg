@@ -446,11 +446,32 @@ set the media encryption key in hexadecimal format
 @item encryption_kid @var{kid}
 set the media encryption key identifier in hexadecimal format
 
+@item encryption_iv @var{encryption_iv}
+Set the media constant encryption IV in hexadecimal format (16 bytes). This is
+only supported with @samp{cenc-aes-cbc} encryption scheme. If omitted, the muxer
+generates a random constant IV per track, or uses 16 zero bytes in bitexact mode.
+
+@item encryption_version @var{encryption_version}
+Set the version of ISO/IEC 23001-7 (Common Encryption) to use. Allowed values are @samp{cenc-v1}, @samp{cenc-v3}.
+With @samp{cenc-aes-ctr} encryption scheme, @samp{cenc-v1} is the default for H.264 and HEVC codecs, while VP9 and AV1 codecs always use @samp{cenc-v3}.
+@samp{cenc-aes-cbc} defaults to @samp{cenc-v3} even when @samp{cenc-v1} requested.
+@samp{cenc-v3} does not support layered HEVC and is only supported with H.264, HEVC, AV1 and VP9 video codecs.
+This option does not have effect on audio codecs.
+
+@item allow_saiz_version @var{bool}
+Allow @code{saiz} values greater than 255 by using version 1 or 2, as defined in ISO/IEC 14496-12:2026.
+When this option is enabled in conjunction with encryption, it adds the mandatory @code{saie} brand
+in @code{compatible_brands} in the @code{ftyp} box.
+This option is useful with codecs with complex subsample structures, such as HEVC or AV1.
+Without encryption, this option has no effect. When encryption is activated, only @samp{mp4} and @samp{ismv} muxers
+support this option and @samp{movflags +cmaf} is unsupported.
+
 @item encryption_scheme @var{scheme}
-configure the encryption scheme, allowed values are @samp{none}, and
-@samp{cenc-aes-ctr}
-The QuickTime @samp{mov} muxer does not support @samp{cenc-aes-ctr}.
-The @samp{hybrid_fragmented} flag is also incompatible with @samp{cenc-aes-ctr}.
+Configure the encryption scheme, allowed values are @samp{none},
+@samp{cenc-aes-ctr} and @samp{cenc-aes-cbc}
+The QuickTime @samp{mov} muxer does not support @samp{cenc-aes-ctr} nor @samp{cenc-aes-cbc}.
+The @samp{cenc-aes-cbc} scheme is supported only by the @samp{mp4} muxer and
+does not support RTP hinting, PCM or IAMF tracks.
 
 @item frag_duration @var{duration}
 Create fragments that are @var{duration} microseconds long.
@@ -583,7 +604,14 @@ is ignored.
 skip writing the mfra/tfra/mfro trailer for fragmented files
 
 @item use_metadata_tags
-use mdta atom for metadata
+Write all movie metadata keys as @code{mdta}. 3GP, 3G2 and PSP ignore this flag.
+Without it, MOV writes only the @code{com.apple.quicktime.*} keys this way, and
+@code{date}, @code{location} and other generic tags replace the values of the
+equivalent QuickTime keys. The other formats except PSP then write a QuickTime
+location in decimal degrees as @code{loci}. MP4 writes the QuickTime capture
+date as @code{date} user data; without this flag, a generic @code{date} takes
+precedence. To remove the location, clear @code{location}, any
+@code{location-@var{lang}} and @code{com.apple.quicktime.location.ISO6709}.
 
 @item write_colr
 write colr atom even if the color info is unspecified. This flag is
@@ -605,8 +633,19 @@ written into the unfinished file.
 @end table
 
 @item movie_timescale @var{scale}
-Set the timescale written in the movie header box (@code{mvhd}).
-Range is 1 to INT_MAX. Default is @code{1000}.
+Set the timescale written in the movie header box (@code{mvhd}). The
+durations in the track header (@code{tkhd}) and edit list (@code{elst})
+boxes use the same timescale.
+
+Range is 0 to INT_MAX. Default is @code{0}, which derives the timescale
+from the stream time bases: the least common multiple of their
+denominators, ignoring attached pictures, but at least @code{1000}. If
+that value does not fit, @code{1000} is used. For example, video with a
+time base of 1/90000 and audio with a time base of 1/48000 give
+@code{720000}.
+
+Set it to @code{1000} to get the fixed timescale that was the default
+before.
 
 @item rtpflags @var{flags}
 Add RTP hinting tracks to the output file.
@@ -1463,6 +1502,20 @@ filter to limit the muxed packet size, because this format does not support
 muxing packets larger than 65535 bytes (3640 samples). For newer ffmpeg
 versions audio is automatically packetized to 36000 byte (2000 sample) packets.
 
+@section dsf
+DSD Stream File (DSF) muxer.
+
+It accepts a single @code{dsd_lsbf_planar} or @code{dsd_msbf_planar} audio
+stream, in packets of 4096 bytes per channel. Only the last packet may be
+shorter. The output must be seekable. Side surround channels are written as the
+back channels that DSF defines, in the same order.
+
+When converting from another DSD format, the decoder must be asked for DSD
+output:
+@example
+ffmpeg -request_sample_fmt dsd -i input.dff output.dsf
+@end example
+
 @section dv
 DV (Digital Video) muxer.
 
@@ -2188,21 +2241,36 @@ ffmpeg -f lavfi -re -i testsrc -c:v h264 -hls_flags delete_segments \
 @end example
 
 @item hls_enc @var{bool}
-Enable (1) or disable (0) the AES128 encryption.
-When enabled every segment generated is encrypted and the encryption key
-is saved as @var{playlist name}.key.
+Enable (1) or disable (0) segment encryption. MPEG-TS uses AES-128
+and fmp4 uses SAMPLE-AES. When enabled, the encryption key is saved as
+@var{playlist name}.key by default. See @option{hls_key_info_file} for
+supplying an existing key and @option{hls_enc_key_url} for setting the URL.
 
 @item hls_enc_key @var{key}
 Specify a 16-octet key to encrypt the segments, by default it is randomly
 generated.
 
+@item hls_enc_key_uri @var{keyuri}
+Write the value of @var{keyuri} as key URI in the playlist.
+
 @item hls_enc_key_url @var{keyurl}
-If set, @var{keyurl} is prepended instead of @var{baseurl} to the key filename
-in the playlist.
+Write the generated key to @var{keyurl} and use the same value as the
+key URI in the playlist if @option{hls_enc_key_uri} is not supplied.
 
 @item hls_enc_iv @var{iv}
 Specify the 16-octet initialization vector for every segment instead of the
 autogenerated ones.
+
+@item encryption_key @var{key}
+Specify a 16-octet media encryption key in hexadecimal for fmp4 SAMPLE-AES
+segments. With @option{hls_enc}, this key replaces random key generation.
+If @option{hls_enc_key} or @option{hls_key_info_file} supplies a key,
+@option{encryption_key} must match its bytes or be omitted.
+
+@item encryption_kid @var{kid}
+Specify a 16-octet key identifier in hexadecimal for fmp4 SAMPLE-AES
+segments. It is stored in the initialization section and defaults to a
+random identifier shared by all variants.
 
 @item hls_segment_type @var{flags}
 Possible values:
@@ -2215,6 +2283,15 @@ compatible with all HLS versions.
 @item fmp4
 Output segment files in fragmented MP4 format, similar to MPEG-DASH.
 fmp4 files may be used in HLS version 7 and above.
+
+When segment encryption is enabled with @option{hls_enc} or
+@option{hls_key_info_file}, fmp4 segments are encrypted with the
+SAMPLE-AES method using the @samp{cenc-aes-cbc} encryption scheme, and the
+playlist key tag is written with @code{METHOD=SAMPLE-AES}.
+For video, the MP4 muxer supports CBCS with H.264, HEVC, AV1, and VP9.
+The MP4 muxer supplies the IV. @option{hls_enc_iv} and the optional IV
+in @option{hls_key_info_file} are ignored. Encrypted fmp4 output does
+not support @option{periodic_rekey} or @option{append_list}.
 @end table
 
 @item hls_fmp4_init_filename @var{filename}
@@ -2230,6 +2307,7 @@ will produce init like this @file{1602678741_init.mp4}.
 
 @item hls_fmp4_init_resend @var{bool}
 Resend init file after m3u8 file refresh every time, default is @var{0}.
+This option is ignored with @option{hls_flags single_file}.
 
 When @option{var_stream_map} is set with two or more variant streams, the
 @var{filename} pattern must contain the string "%v", this string specifies
@@ -3296,8 +3374,9 @@ Set the first PID for elementary streams. Default is @code{0x0100}, minimum is
 where the elementary stream PIDs are fixed.
 
 @item mpegts_m2ts_mode @var{boolean}
-Enable m2ts mode if set to @code{1}. Default value is @code{-1} which
-disables m2ts mode.
+Set to @code{1} to enable Blu-ray M2TS mode or @code{0} to disable it.
+The default @code{-1} enables this mode only for output filenames with
+the @file{.m2ts} extension.
 
 @item muxrate @var{integer}
 Set a constant muxrate. Default is VBR.
@@ -3387,6 +3466,7 @@ ffmpeg -i file.mpg -c copy \
 @section mxf, mxf_d10, mxf_opatom
 
 The @code{mxf_opatom} muxer writes one clip-wrapped essence element.
+It requires seekable output.
 It does not accept ProRes or ancillary data, including EIA-608 captions
 mapped to ANC. For ProRes, use @code{-f mxf} when OP1a is suitable.
 
@@ -3785,6 +3865,8 @@ list of comma separated integer numbers, in increasing order.
 This option specifies to start a new segment whenever a reference
 stream key frame is found and the sequential number (starting from 0)
 of the frame is greater or equal to the next value in the list.
+In MP4 and MPEG-TS segments, E-AC-3 frames are counted in packets of six
+audio blocks.
 
 @item segment_wrap @var{limit}
 Wrap around segment index once it reaches @var{limit}.

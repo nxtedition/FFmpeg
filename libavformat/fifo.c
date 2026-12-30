@@ -22,6 +22,7 @@
 #include <stdatomic.h>
 
 #include "libavutil/avassert.h"
+#include "libavutil/common.h"
 #include "libavutil/opt.h"
 #include "libavutil/time.h"
 #include "libavutil/thread.h"
@@ -45,6 +46,7 @@ typedef struct FifoContext {
     AVThreadMessageQueue *queue;
 
     pthread_t writer_thread;
+    int writer_thread_running;
 
     /* Return value of last write_trailer_call */
     int write_trailer_ret;
@@ -81,6 +83,8 @@ typedef struct FifoContext {
     volatile uint8_t overflow_flag;
 
     atomic_int_least64_t queue_duration;
+    atomic_int skip_timeshift_delay;
+    atomic_int abort_recovery;
     int64_t last_sent_dts;
     int64_t timeshift;
 } FifoContext;
@@ -89,7 +93,7 @@ typedef struct FifoThreadContext {
     AVFormatContext *avf;
 
     /* Timestamp of last failure.
-     * This is either pts in case stream time is used,
+     * This is either pts in microseconds in case stream time is used,
      * or microseconds as returned by av_gettime_relative() */
     int64_t last_recovery_ts;
 
@@ -192,9 +196,6 @@ static int fifo_thread_write_packet(FifoThreadContext *ctx, AVPacket *pkt)
     int ret, s_idx;
     int64_t orig_pts, orig_dts, orig_duration;
     enum AVMediaType stream_codec_type = avf->streams[pkt->stream_index]->codecpar->codec_type;
-
-    if (fifo->timeshift && pkt->dts != AV_NOPTS_VALUE)
-        atomic_fetch_sub_explicit(&fifo->queue_duration, next_duration(avf, pkt, &ctx->last_received_dts), memory_order_relaxed);
 
     if (ctx->drop_until_keyframe) {
         if (pkt->flags & AV_PKT_FLAG_KEY) {
@@ -308,7 +309,21 @@ static void free_message(void *msg)
         av_packet_unref(&fifo_msg->pkt);
 }
 
-static int fifo_thread_process_recovery_failure(FifoThreadContext *ctx, AVPacket *pkt,
+/* Stream time in microseconds, that of the last attempt for other messages
+ * than packets */
+static int64_t message_streamtime(const FifoThreadContext *ctx, const FifoMessage *msg)
+{
+    const AVPacket *pkt = &msg->pkt;
+
+    if (msg->type != FIFO_WRITE_PACKET)
+        return ctx->last_recovery_ts;
+    if (pkt->pts == AV_NOPTS_VALUE)
+        return AV_NOPTS_VALUE;
+    return av_rescale_q(pkt->pts, ctx->avf->streams[pkt->stream_index]->time_base,
+                        AV_TIME_BASE_Q);
+}
+
+static int fifo_thread_process_recovery_failure(FifoThreadContext *ctx, const FifoMessage *msg,
                                                 int err_no)
 {
     AVFormatContext *avf = ctx->avf;
@@ -319,10 +334,10 @@ static int fifo_thread_process_recovery_failure(FifoThreadContext *ctx, AVPacket
            av_err2str(err_no));
 
     if (fifo->recovery_wait_streamtime) {
-        if (pkt->pts == AV_NOPTS_VALUE)
+        if (msg->type == FIFO_WRITE_PACKET && msg->pkt.pts == AV_NOPTS_VALUE)
             av_log(avf, AV_LOG_WARNING, "Packet does not contain presentation"
                    " timestamp, recovery will be attempted immediately");
-        ctx->last_recovery_ts = pkt->pts;
+        ctx->last_recovery_ts = message_streamtime(ctx, msg);
     } else {
         ctx->last_recovery_ts = av_gettime_relative();
     }
@@ -344,7 +359,6 @@ static int fifo_thread_attempt_recovery(FifoThreadContext *ctx, FifoMessage *msg
 {
     AVFormatContext *avf = ctx->avf;
     FifoContext *fifo = avf->priv_data;
-    AVPacket *pkt = &msg->pkt;
     int64_t time_since_recovery;
     int ret;
 
@@ -363,10 +377,9 @@ static int fifo_thread_attempt_recovery(FifoThreadContext *ctx, FifoMessage *msg
                                 AV_NOPTS_VALUE : 0;
     } else {
         if (fifo->recovery_wait_streamtime) {
-            if (ctx->last_recovery_ts == AV_NOPTS_VALUE) {
-                AVRational tb = avf->streams[pkt->stream_index]->time_base;
-                time_since_recovery = av_rescale_q(pkt->pts - ctx->last_recovery_ts,
-                                                   tb, AV_TIME_BASE_Q);
+            int64_t ts = message_streamtime(ctx, msg);
+            if (ctx->last_recovery_ts != AV_NOPTS_VALUE && ts != AV_NOPTS_VALUE) {
+                time_since_recovery = av_sat_sub64(ts, ctx->last_recovery_ts);
             } else {
                 /* Enforce recovery immediately */
                 time_since_recovery = fifo->recovery_wait_time;
@@ -375,7 +388,8 @@ static int fifo_thread_attempt_recovery(FifoThreadContext *ctx, FifoMessage *msg
             time_since_recovery = av_gettime_relative() - ctx->last_recovery_ts;
         }
 
-        if (time_since_recovery < fifo->recovery_wait_time)
+        /* pts can go back, so check for a wait first */
+        if (fifo->recovery_wait_time && time_since_recovery < fifo->recovery_wait_time)
             return AVERROR(EAGAIN);
     }
 
@@ -395,10 +409,11 @@ static int fifo_thread_attempt_recovery(FifoThreadContext *ctx, FifoMessage *msg
     ret = fifo_thread_dispatch_message(ctx, msg);
     if (ret < 0) {
         if (is_recoverable(fifo, ret)) {
-            return fifo_thread_process_recovery_failure(ctx, pkt, ret);
-        } else {
-            goto fail;
+            ret = fifo_thread_process_recovery_failure(ctx, msg, ret);
+            if (ret == AVERROR(EAGAIN))
+                return ret;
         }
+        goto fail;
     } else {
         av_log(avf, AV_LOG_INFO, "Recovery successful\n");
         ctx->recovery_nr = 0;
@@ -425,6 +440,10 @@ static int fifo_thread_recover(FifoThreadContext *ctx, FifoMessage *msg, int err
                 av_usleep(FFMIN(10000, time_to_wait));
         }
 
+        if (atomic_load_explicit(&fifo->abort_recovery, memory_order_relaxed)) {
+            free_message(msg);
+            return AVERROR_EXIT;
+        }
         ret = fifo_thread_attempt_recovery(ctx, msg, err_no);
     } while (ret == AVERROR(EAGAIN) && !fifo->drop_pkts_on_overflow);
 
@@ -492,7 +511,8 @@ static void *fifo_consumer_thread(void *data)
             av_log(avf, AV_LOG_INFO, "FIFO queue flushed\n");
 
         if (fifo->timeshift)
-            while (atomic_load_explicit(&fifo->queue_duration, memory_order_relaxed) < fifo->timeshift)
+            while (!atomic_load_explicit(&fifo->skip_timeshift_delay, memory_order_relaxed) &&
+                   atomic_load_explicit(&fifo->queue_duration, memory_order_relaxed) < fifo->timeshift)
                 av_usleep(10000);
 
         ret = av_thread_message_queue_recv(queue, &msg, 0);
@@ -500,6 +520,13 @@ static void *fifo_consumer_thread(void *data)
             av_thread_message_queue_set_err_send(queue, ret);
             break;
         }
+
+        /* packets dropped by the recovery have left the queue too */
+        if (fifo->timeshift && msg.type == FIFO_WRITE_PACKET &&
+            msg.pkt.dts != AV_NOPTS_VALUE)
+            atomic_fetch_sub_explicit(&fifo->queue_duration,
+                                      next_duration(avf, &msg.pkt, &fifo_thread_ctx.last_received_dts),
+                                      memory_order_relaxed);
     }
 
     fifo->write_trailer_ret = fifo_thread_write_trailer(&fifo_thread_ctx);
@@ -552,6 +579,8 @@ static int fifo_init(AVFormatContext *avf)
         return AVERROR(EINVAL);
     }
     atomic_init(&fifo->queue_duration, 0);
+    atomic_init(&fifo->skip_timeshift_delay, 0);
+    atomic_init(&fifo->abort_recovery, 0);
     fifo->last_sent_dts = AV_NOPTS_VALUE;
 
 #ifdef FIFO_TEST
@@ -596,7 +625,8 @@ static int fifo_write_header(AVFormatContext *avf)
         av_log(avf, AV_LOG_ERROR, "Failed to start thread: %s\n",
                av_err2str(AVERROR(ret)));
         ret = AVERROR(ret);
-    }
+    } else
+        fifo->writer_thread_running = 1;
 
     return ret;
 }
@@ -670,10 +700,11 @@ static int fifo_write_trailer(AVFormatContext *avf)
             av_usleep(10000);
             ret = av_thread_message_queue_send(fifo->queue, &msg, AV_THREAD_MESSAGE_NONBLOCK);
         } while (ret >= 0 || ret == AVERROR(EAGAIN));
-        atomic_store(&fifo->queue_duration, INT64_MAX);
+        atomic_store(&fifo->skip_timeshift_delay, 1);
     }
 
     ret = pthread_join(fifo->writer_thread, NULL);
+    fifo->writer_thread_running = 0;
     if (ret < 0) {
         av_log(avf, AV_LOG_ERROR, "pthread join error: %s\n",
                av_err2str(AVERROR(ret)));
@@ -688,6 +719,12 @@ static void fifo_deinit(AVFormatContext *avf)
 {
     FifoContext *fifo = avf->priv_data;
 
+    if (fifo->writer_thread_running) {
+        atomic_store(&fifo->abort_recovery, 1);
+        atomic_store(&fifo->skip_timeshift_delay, 1);
+        av_thread_message_queue_set_err_recv(fifo->queue, AVERROR_EOF);
+        pthread_join(fifo->writer_thread, NULL);
+    }
     avformat_free_context(fifo->avf);
     av_thread_message_queue_free(&fifo->queue);
     if (fifo->overflow_flag_lock_initialized)

@@ -29,7 +29,8 @@ FATE_VCODEC-$(call ENCDEC, VC2 DIRAC, MOV) += vc2-420p
 FATE_VCODEC_SCALE-$(call ENCDEC, VC2 DIRAC, MOV) += vc2-420p10 vc2-420p12 \
                                                     vc2-422p vc2-422p10 vc2-422p12 \
                                                     vc2-444p vc2-444p10 vc2-444p12 \
-                                                    vc2-thaar vc2-t5_3
+                                                    vc2-thaar vc2-t5_3 \
+                                                    vc2-depth5 vc2-80x64
 fate-vsynth1-vc2-4%:             FMT      = mov
 fate-vsynth1-vc2-4%:             ENCOPTS = -pix_fmt yuv$(@:fate-vsynth1-vc2-%=%) \
                                            -c:v vc2 -frames 5 -strict -1
@@ -39,6 +40,11 @@ fate-vsynth2-vc2-4%:             ENCOPTS = -pix_fmt yuv$(@:fate-vsynth2-vc2-%=%)
 fate-vsynth_lena-vc2-4%:         FMT      = mov
 fate-vsynth_lena-vc2-4%:         ENCOPTS = -pix_fmt yuv$(@:fate-vsynth_lena-vc2-%=%) \
                                            -c:v vc2 -frames 5 -strict -1
+
+fate-vsynth%-vc2-depth5:         FMT     = mov
+fate-vsynth%-vc2-depth5:         ENCOPTS = -pix_fmt yuv422p10 -c:v vc2 -frames 5 -strict -1 -wavelet_depth 5
+fate-vsynth%-vc2-80x64:          FMT     = mov
+fate-vsynth%-vc2-80x64:          ENCOPTS = -s 80x64 -pix_fmt yuv422p -c:v vc2 -frames 5 -strict -1 -wavelet_depth 4
 
 fate-vsynth1-vc2-t%:             FMT     = mov
 fate-vsynth1-vc2-t%:             ENCOPTS = -pix_fmt yuv422p10 -c:v vc2 -frames 5 -strict -1 -wavelet_type $(@:fate-vsynth1-vc2-t%=%)
@@ -304,6 +310,14 @@ fate-vsynth%-mpeg2-422:          ENCOPTS = -b:v 1000k                   \
                                            -pix_fmt yuv422p
 fate-vsynth%-mpeg2-idct-int:     ENCOPTS = -qscale 10 -idct int -dct int -intra_dc_precision 2
 fate-vsynth%-mpeg2-ilace:        ENCOPTS = -qscale 10 -flags +ildct+ilme
+
+FATE_VCODEC_LAYOUT-$(call ENCDEC, MPEG2VIDEO, MPEG2VIDEO MPEGVIDEO, PAD_FILTER CROP_FILTER SETPARAMS_FILTER SCALE_FILTER) += \
+    fate-vsynth1-mpeg2-ilace-layout
+fate-vsynth%-mpeg2-ilace-layout: FMT     = mpeg2video
+fate-vsynth%-mpeg2-ilace-layout: CODEC   = mpeg2video
+fate-vsynth%-mpeg2-ilace-layout: ENCOPTS = -vf setparams=chroma_location=left,pad=384:288:0:0,crop=352:272:0:16 \
+                                           -qscale 10 -flags +ildct+ilme
+
 fate-vsynth%-mpeg2-ivlc-qprd:    ENCOPTS = -b:v 500k                    \
                                            -bf 2                        \
                                            -trellis 1                   \
@@ -348,6 +362,13 @@ fate-vsynth%-mpeg4-layout:       ENCOPTS = -vf pad=384:288:0:0,crop=352:288:0:0 
                                            $(MPEG4_ADAP_OPTS)
 fate-vsynth%-mpeg4-layout-ref:   CMD     = sed s/mpeg4-layout/mpeg4-adap/g $(SRC_PATH)/tests/ref/vsynth/$(@:fate-%-ref=%)
 fate-vsynth%-mpeg4-layout-ref:   REF     = $(SRC_PATH)/tests/ref/vsynth/$(@:fate-%-layout-ref=%)-adap
+
+FATE_VCODEC_BRD-$(call ENCDEC, MPEG4, AVI, CROP_FILTER SCALE_FILTER) += fate-vsynth3-mpeg4-brd
+FATE_VCODEC_BRD-$(call ENCDEC, MPEG4, AVI, SCALE_FILTER)             += fate-vsynth3-mpeg4-brd-scale
+fate-vsynth%-mpeg4-brd:          ENCOPTS = -vf crop=33:33:0:0:exact=1      \
+                                           -qscale 7 -bf 2 -b_strategy 2
+fate-vsynth%-mpeg4-brd-scale:    ENCOPTS = -qscale 7 -bf 2 -b_strategy 2   \
+                                           -brd_scale 1
 
 fate-vsynth%-mpeg4-adv:          ENCOPTS = -qscale 9 -flags +mv4+aic       \
                                            -data_partitioning 1 -trellis 1 \
@@ -482,6 +503,10 @@ FATE_VCODEC_SCALE-$(call ENCDEC, SVQ1, MOV)   += svq1
 fate-vsynth%-svq1:               ENCOPTS = -qscale 3 -pix_fmt yuv410p
 fate-vsynth%-svq1:               FMT     = mov
 
+FATE_FFMPEG-$(call TRANSCODE, SVQ1, MOV, LAVFI_INDEV WRAPPED_AVFRAME_DECODER TESTSRC2_FILTER FORMAT_FILTER SCALE_FILTER) += fate-svq1-non-mod4-chroma
+fate-svq1-non-mod4-chroma: CMD = transcode lavfi "testsrc2=size=66x66:rate=25" mov \
+    "-vf scale -pix_fmt yuv410p -c:v svq1 -qscale 3 -frames:v 4" "-c:v rawvideo"
+
 FATE_VCODEC_SCALE-$(call ENCDEC, R210, AVI)   += r210
 
 FATE_VCODEC_SCALE-$(call ENCDEC, V210, AVI)   += v210 v210-10
@@ -536,6 +561,7 @@ FATE_VCODEC-$(CONFIG_SCALE_FILTER) += $(FATE_VCODEC_SCALE-yes)
 FATE_VCODEC += $(FATE_VCODEC-yes)
 FATE_VCODEC := $(if $(call ENCDEC, RAWVIDEO, RAWVIDEO),$(FATE_VCODEC))
 FATE_VCODEC_LAYOUT := $(if $(call ENCDEC, RAWVIDEO, RAWVIDEO),$(FATE_VCODEC_LAYOUT-yes))
+FATE_VCODEC_BRD := $(if $(call ENCDEC, RAWVIDEO, RAWVIDEO),$(FATE_VCODEC_BRD-yes))
 FATE_VSYNTH1 = $(FATE_VCODEC:%=fate-vsynth1-%) $(FATE_VCODEC_LAYOUT)
 FATE_VSYNTH2 = $(FATE_VCODEC:%=fate-vsynth2-%)
 FATE_VSYNTH_LENA = $(FATE_VCODEC:%=fate-vsynth_lena-%)
@@ -551,7 +577,7 @@ INC_PAR_OFF  = cinepak h261 h261-trellis h263 h263p h263-obmc msvideo1 \
 VSYNTH3_OFF  = $(RESIZE_OFF) $(INC_PAR_OFF)
 
 FATE_VCODEC3 = $(filter-out $(VSYNTH3_OFF),$(FATE_VCODEC))
-FATE_VSYNTH3 = $(FATE_VCODEC3:%=fate-vsynth3-%)
+FATE_VSYNTH3 = $(FATE_VCODEC3:%=fate-vsynth3-%) $(FATE_VCODEC_BRD)
 
 $(FATE_VSYNTH1): tests/data/vsynth1.yuv
 $(FATE_VSYNTH2): tests/data/vsynth2.yuv
@@ -566,3 +592,10 @@ fate-vsynth2: $(FATE_VSYNTH2)
 fate-vsynth_lena: $(FATE_VSYNTH_LENA)
 fate-vsynth3: $(FATE_VSYNTH3)
 fate-vcodec:  fate-vsynth1 fate-vsynth_lena fate-vsynth2 fate-vsynth3 $(FATE_MJPEG_RST-yes)
+
+FATE_VC2ENC-$(call FILTERFRAMECRC, COLOR FORMAT GEQ SETFIELD, VC2_ENCODER) += fate-vc2enc-fields
+fate-vc2enc-fields: CMD = framecrc -lavfi "color=gray:s=320x240:r=25:d=0.08,format=yuv420p,geq=lum=if(mod(Y+N+1\,2)\,128\,mod((X+N)*(X+Y)*37\,256)):cb=128:cr=128,setfield=tff" -c:v vc2
+
+FATE_AVCONV += $(FATE_VC2ENC-yes)
+fate-vc2enc: $(FATE_VC2ENC-yes)
+fate-vcodec: fate-vc2enc

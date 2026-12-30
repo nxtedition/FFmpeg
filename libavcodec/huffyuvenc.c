@@ -715,7 +715,7 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
     const int fake_vstride = (1 + s->interlaced) * p->linesize[2];
     int i, j, size = 0, ret;
 
-    if ((ret = ff_alloc_packet(avctx, pkt, width * height * 3 * 4 + FF_INPUT_BUFFER_MIN_SIZE)) < 0)
+    if ((ret = ff_alloc_packet(avctx, pkt, (int64_t)width * height * 3 * 4 + FF_INPUT_BUFFER_MIN_SIZE)) < 0)
         return ret;
 
     if (s->context) {
@@ -903,6 +903,8 @@ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
                 h >>= s->chroma_v_shift;
                 fake_stride = plane == 1 ? fake_ustride : fake_vstride;
             }
+            if (!w)
+                continue;
 
             left = sub_left_prediction(s, s->temp[0], p->data[plane], w , 0);
 

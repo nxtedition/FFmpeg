@@ -31,6 +31,7 @@
 #include "libavcodec/ac3_parser_internal.h"
 #include "libavcodec/bytestream.h"
 #include "libavcodec/defs.h"
+#include "libavcodec/dra.h"
 #include "libavcodec/h264.h"
 #include "libavcodec/hevc/hevc.h"
 #include "libavcodec/opus/tab.h"
@@ -64,6 +65,8 @@ typedef struct MpegTSSection {
 
 typedef struct MpegTSService {
     MpegTSSection pmt; /* MPEG-2 PMT table context */
+    int pmt_version;
+    int pmt_dirty;
     int sid;           /* service ID */
     uint8_t name[256];
     uint8_t provider_name[256];
@@ -143,6 +146,8 @@ typedef struct MpegTSWrite {
 /* a PES packet header is generated every DEFAULT_PES_HEADER_FREQ packets */
 #define DEFAULT_PES_HEADER_FREQ  16
 #define DEFAULT_PES_PAYLOAD_SIZE ((DEFAULT_PES_HEADER_FREQ - 1) * 184 + 170)
+/* PES_packet_length includes three fixed bytes and up to ten PTS/DTS bytes. */
+#define MAX_DRA_PES_PAYLOAD (UINT16_MAX - 3 - 10)
 
 /* The section length is 12 bits. The first 2 are set to 0, the remaining
  * 10 bits should not exceed 1021. */
@@ -256,6 +261,7 @@ typedef struct MpegTSWriteStream {
     int cc;
     int discontinuity;
     int payload_size;
+    int payload_capacity;
     int first_timestamp_checked; ///< first pts/dts check needed
     int prev_payload_key;
     int64_t payload_pts;
@@ -274,6 +280,9 @@ typedef struct MpegTSWriteStream {
 
     DVBAC3Descriptor *dvb_ac3_desc;
 
+    /* DRA audio descriptor from the current core header, or -1 until known. */
+    int dra_config;
+
     int nb_stream_groups;
     AVStreamGroup **stream_groups;
 } MpegTSWriteStream;
@@ -288,7 +297,7 @@ static void mpegts_write_pat(AVFormatContext *s)
     q = data;
     if (ts->flags & MPEGTS_FLAG_NIT) {
         put16(&q, 0x0000);
-        put16(&q, NIT_PID);
+        put16(&q, 0xe000 | NIT_PID);
     }
     for (i = 0; i < ts->nb_services; i++) {
         service = ts->services[i];
@@ -435,6 +444,7 @@ static int get_dvb_stream_type(AVFormatContext *s, AVStream *st)
     case AV_CODEC_ID_TRUEHD:
         stream_type = STREAM_TYPE_BLURAY_AUDIO_TRUEHD; // should be STREAM_TYPE_PRIVATE_DATA (ETSI TS 101 154), needs a DTS-HD_descriptor() (ETSI EN 300 468)
         break;
+    case AV_CODEC_ID_DRA:
     case AV_CODEC_ID_OPUS:
         stream_type = STREAM_TYPE_PRIVATE_DATA;
         break;
@@ -496,9 +506,24 @@ static int get_m2ts_stream_type(AVFormatContext *s, AVStream *st)
         stream_type = STREAM_TYPE_BLURAY_AUDIO_AC3;
         break;
     case AV_CODEC_ID_DTS:
-        stream_type = (st->codecpar->ch_layout.nb_channels > 6) ?
-                        STREAM_TYPE_BLURAY_AUDIO_DTS_HD :
-                        STREAM_TYPE_BLURAY_AUDIO_DTS;
+        switch (st->codecpar->profile) {
+        case AV_PROFILE_DTS_HD_MA:
+        case AV_PROFILE_DTS_HD_MA_X:
+        case AV_PROFILE_DTS_HD_MA_X_IMAX:
+            stream_type = STREAM_TYPE_BLURAY_AUDIO_DTS_HD_MASTER;
+            break;
+        case AV_PROFILE_DTS_HD_HRA:
+            stream_type = STREAM_TYPE_BLURAY_AUDIO_DTS_HD;
+            break;
+        case AV_PROFILE_UNKNOWN:
+            stream_type = (st->codecpar->ch_layout.nb_channels > 6) ?
+                            STREAM_TYPE_BLURAY_AUDIO_DTS_HD :
+                            STREAM_TYPE_BLURAY_AUDIO_DTS;
+            break;
+        default:
+            stream_type = STREAM_TYPE_BLURAY_AUDIO_DTS;
+            break;
+        }
         break;
     case AV_CODEC_ID_TRUEHD:
         stream_type = STREAM_TYPE_BLURAY_AUDIO_TRUEHD;
@@ -522,6 +547,18 @@ static int get_m2ts_stream_type(AVFormatContext *s, AVStream *st)
     }
 
     return stream_type;
+}
+
+static int service_has_stream(const MpegTSService *service, unsigned index)
+{
+    const AVProgram *program = service->program;
+
+    if (!program)
+        return 1;
+    for (unsigned i = 0; i < program->nb_stream_indexes; i++)
+        if (program->stream_index[i] == index)
+            return 1;
+    return 0;
 }
 
 static int mpegts_write_pmt(AVFormatContext *s, MpegTSService *service)
@@ -558,19 +595,13 @@ static int mpegts_write_pmt(AVFormatContext *s, MpegTSService *service)
         const char *language = lang && strlen(lang->value) >= 3 ? lang->value : default_language;
         enum AVCodecID codec_id = st->codecpar->codec_id;
 
-        if (s->nb_programs) {
-            int k, found = 0;
-            AVProgram *program = service->program;
+        if (!service_has_stream(service, i))
+            continue;
 
-            for (k = 0; k < program->nb_stream_indexes; k++)
-                if (program->stream_index[k] == i) {
-                    found = 1;
-                    break;
-                }
-
-            if (!found)
-                continue;
-        }
+        /* The DRA audio descriptor needs the core rate and channel counts.
+         * Wait for the first frame before announcing this stream. */
+        if (codec_id == AV_CODEC_ID_DRA && ts_st->dra_config < 0)
+            continue;
 
         if (q - data > SECTION_LENGTH - 32) {
             err = 1;
@@ -587,6 +618,13 @@ static int mpegts_write_pmt(AVFormatContext *s, MpegTSService *service)
         /* write optional descriptors here */
         switch (st->codecpar->codec_type) {
         case AVMEDIA_TYPE_AUDIO:
+            if (codec_id == AV_CODEC_ID_DRA) {
+                /* GB/T 22726-2008, section 8: DRA1 follows ES_info_length. */
+                put_registration_descriptor(&q, MKTAG('D', 'R', 'A', '1'));
+                *q++ = DRA_AUDIO_DESCRIPTOR;
+                *q++ = 2;
+                put16(&q, ts_st->dra_config);
+            }
             if (codec_id == AV_CODEC_ID_AC3)
                 put_registration_descriptor(&q, MKTAG('A', 'C', '-', '3'));
             if (codec_id == AV_CODEC_ID_EAC3)
@@ -897,7 +935,11 @@ static int mpegts_write_pmt(AVFormatContext *s, MpegTSService *service)
                "Try reducing the number of languages in the audio streams "
                "or the total number of streams.\n", i);
 
-    mpegts_write_section1(&service->pmt, PMT_TID, service->sid, ts->tables_version, 0, 0,
+    if (service->pmt_dirty) {
+        service->pmt_version = (service->pmt_version + 1) & 31;
+        service->pmt_dirty = 0;
+    }
+    mpegts_write_section1(&service->pmt, PMT_TID, service->sid, service->pmt_version, 0, 0,
                           data, q - data);
     return 0;
 }
@@ -1028,7 +1070,7 @@ static void write_packet(AVFormatContext *s, const uint8_t *packet)
     MpegTSWrite *ts = s->priv_data;
     if (ts->m2ts_mode) {
         int64_t pcr = get_pcr(s->priv_data);
-        uint32_t tp_extra_header = pcr % 0x3fffffff;
+        uint32_t tp_extra_header = pcr & 0x3fffffff;
         tp_extra_header = AV_RB32(&tp_extra_header);
         avio_write(s->pb, (unsigned char *) &tp_extra_header,
                    sizeof(tp_extra_header));
@@ -1065,6 +1107,7 @@ static MpegTSService *mpegts_add_service(AVFormatContext *s, int sid,
     service = av_mallocz(sizeof(MpegTSService));
     if (!service)
         return NULL;
+    service->pmt_version   = ts->tables_version;
     service->pmt.pid       = ts->pmt_start_pid + ts->nb_services;
     service->sid           = sid;
     service->pcr_pid       = 0x1fff;
@@ -1198,7 +1241,7 @@ static int mpegts_init(AVFormatContext *s)
     }
 
     // round up to a whole number of TS packets
-    ts->pes_payload_size = (ts->pes_payload_size + 14 + 183) / 184 * 184 - 14;
+    ts->pes_payload_size = FFMIN((ts->pes_payload_size + 14LL + 183) / 184 * 184 - 14, INT_MAX);
 
     ts->sdt.remaining    = SECTION_LENGTH - 3;
 
@@ -1247,9 +1290,26 @@ static int mpegts_init(AVFormatContext *s)
         }
         st->priv_data = ts_st;
 
+        ts_st->payload_capacity = ts->pes_payload_size;
+        if (st->codecpar->codec_id == AV_CODEC_ID_DRA) {
+            if (ts->m2ts_mode) {
+                av_log(s, AV_LOG_ERROR, "DRA is unsupported in Blu-ray mode\n");
+                return AVERROR(EINVAL);
+            }
+            ts_st->dra_config = -1;
+            ts_st->payload_capacity = FFMIN(ts_st->payload_capacity, MAX_DRA_PES_PAYLOAD);
+        }
+
         avpriv_set_pts_info(st, 33, 1, 90000);
 
-        ts_st->payload = av_mallocz(ts->pes_payload_size);
+        /* A PES packet carries access units of six blocks (ATSC A/52 G.3.3). */
+        if (st->codecpar->codec_id == AV_CODEC_ID_EAC3) {
+            ret = ff_stream_add_bitstream_filter(st, "eac3_frame_merge", NULL);
+            if (ret < 0)
+                return ret;
+        }
+
+        ts_st->payload = av_mallocz(ts_st->payload_capacity);
         if (!ts_st->payload) {
             return AVERROR(ENOMEM);
         }
@@ -1448,7 +1508,12 @@ static void retransmit_si_info(AVFormatContext *s, int force_pat, int force_sdt,
 
 static int write_pcr_bits(uint8_t *buf, int64_t pcr)
 {
-    int64_t pcr_low = pcr % SYSTEM_CLOCK_FREQUENCY_DIVISOR, pcr_high = pcr / SYSTEM_CLOCK_FREQUENCY_DIVISOR;
+    const int64_t wrap = (INT64_C(1) << 33) * SYSTEM_CLOCK_FREQUENCY_DIVISOR;
+    int64_t pcr_low, pcr_high;
+
+    pcr      = (pcr % wrap + wrap) % wrap;
+    pcr_low  = pcr % SYSTEM_CLOCK_FREQUENCY_DIVISOR;
+    pcr_high = pcr / SYSTEM_CLOCK_FREQUENCY_DIVISOR;
 
     *buf++ = pcr_high >> 25;
     *buf++ = pcr_high >> 17;
@@ -1477,9 +1542,8 @@ static void mpegts_insert_null_packet(AVFormatContext *s)
 
 /* Write a single transport stream packet with a PCR and no payload */
 static void mpegts_insert_pcr_only_pid(AVFormatContext *s, int pid, int cc,
-                                       int discontinuity)
+                                       int discontinuity, int64_t pcr)
 {
-    MpegTSWrite *ts = s->priv_data;
     uint8_t *q;
     uint8_t buf[TS_PACKET_SIZE];
 
@@ -1495,7 +1559,7 @@ static void mpegts_insert_pcr_only_pid(AVFormatContext *s, int pid, int cc,
         q[-1] |= 0x80;
 
     /* PCR coded into 6 bytes */
-    q += write_pcr_bits(q, get_pcr(ts));
+    q += write_pcr_bits(q, pcr);
 
     /* stuffing bytes */
     memset(q, STUFFING_BYTE, TS_PACKET_SIZE - (q - buf));
@@ -1505,7 +1569,8 @@ static void mpegts_insert_pcr_only_pid(AVFormatContext *s, int pid, int cc,
 static void mpegts_insert_pcr_only(AVFormatContext *s, AVStream *st)
 {
     MpegTSWriteStream *ts_st = st->priv_data;
-    mpegts_insert_pcr_only_pid(s, ts_st->pid, ts_st->cc, ts_st->discontinuity);
+    mpegts_insert_pcr_only_pid(s, ts_st->pid, ts_st->cc, ts_st->discontinuity,
+                               get_pcr(s->priv_data));
     ts_st->discontinuity = 0;
 }
 
@@ -1613,7 +1678,7 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
         force_pat = 1;
     }
 
-    if (ts->flags & MPEGTS_FLAG_REEMIT_PAT_PMT) {
+    if (payload_size > 0 && (ts->flags & MPEGTS_FLAG_REEMIT_PAT_PMT)) {
         force_pat = 1;
         force_sdt = 1;
         force_nit = 1;
@@ -1641,7 +1706,7 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
                 /* Dedicated PCR PID: send adaptation-only packets on that PID */
                 if (pcr - ts->pcr_stream_last_pcr >= ts->pcr_stream_pcr_period) {
                     ts->pcr_stream_last_pcr = FFMAX(pcr - ts->pcr_stream_pcr_period, ts->pcr_stream_last_pcr + ts->pcr_stream_pcr_period);
-                    mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0);
+                    mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0, pcr);
                     pcr = get_pcr(ts);
                 }
                 ts->next_pcr = ts->pcr_stream_last_pcr + ts->pcr_stream_pcr_period;
@@ -1674,7 +1739,7 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
                     int64_t cur_pcr = get_pcr(ts);
                     if (cur_pcr - ts->pcr_stream_last_pcr >= ts->pcr_stream_pcr_period) {
                         ts->pcr_stream_last_pcr = FFMAX(cur_pcr - ts->pcr_stream_pcr_period, ts->pcr_stream_last_pcr + ts->pcr_stream_pcr_period);
-                        mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0);
+                        mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0, cur_pcr);
                     } else {
                         mpegts_insert_null_packet(s);
                     }
@@ -1690,7 +1755,7 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
             /* VBR mode with dedicated PCR PID */
             if (pcr - ts->pcr_stream_last_pcr >= ts->pcr_stream_pcr_period && is_start) {
                 ts->pcr_stream_last_pcr = FFMAX(pcr - ts->pcr_stream_pcr_period, ts->pcr_stream_last_pcr + ts->pcr_stream_pcr_period);
-                mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0);
+                mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0, pcr);
             }
         } else if (ts_st->pcr_period && pcr != AV_NOPTS_VALUE) {
             if (pcr - ts_st->last_pcr >= ts_st->pcr_period && is_start) {
@@ -1898,6 +1963,44 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
         write_packet(s, buf);
     }
     ts_st->prev_payload_key = key;
+}
+
+static void flush_audio_payload(AVFormatContext *s, AVStream *st, int stream_id)
+{
+    MpegTSWriteStream *ts_st = st->priv_data;
+
+    if (ts_st->payload_size) {
+        mpegts_write_pes(s, st, ts_st->payload, ts_st->payload_size,
+                         ts_st->payload_pts, ts_st->payload_dts,
+                         ts_st->payload_flags & AV_PKT_FLAG_KEY, stream_id);
+        ts_st->payload_size = 0;
+        ts_st->opus_queued_samples = 0;
+    }
+}
+
+static void update_dra_config(AVFormatContext *s, AVStream *st, const DRAHeader *h)
+{
+    MpegTSWrite *ts = s->priv_data;
+    MpegTSWriteStream *ts_st = st->priv_data;
+    /* Broadcast PMTs carry the count directly; GB/T 22726-2008 C.4
+     * specifies the count minus one. */
+    int normal_channels = h->normal_channels - (s->strict_std_compliance >= FF_COMPLIANCE_STRICT);
+    int config = h->rate_index << 12 | normal_channels << 6 | h->lfe_channels << 4;
+
+    if (ts_st->dra_config == config)
+        return;
+    /* Write all audio described by the old PMT before publishing the change. */
+    flush_audio_payload(s, st, -1);
+    ts_st->dra_config = config;
+    if (ts->last_pat_ts == AV_NOPTS_VALUE)
+        return;
+    for (int i = 0; i < ts->nb_services; i++) {
+        MpegTSService *service = ts->services[i];
+        if (service_has_stream(service, st->index)) {
+            service->pmt_dirty = 1;
+            ts->flags |= MPEGTS_FLAG_REEMIT_PAT_PMT;
+        }
+    }
 }
 
 static int check_h26x_startcode(AVFormatContext *s, const AVStream *st, const AVPacket *pkt, const char *codec)
@@ -2334,28 +2437,44 @@ static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
             ts_st->dvb_ac3_desc = dvb_ac3_desc;
         }
         av_free(hdr);
+    } else if (st->codecpar->codec_id == AV_CODEC_ID_DRA) {
+        DRAHeader h;
+
+        if (!ff_dra_read_header(buf, size, &h) || h.core_size > size) {
+            av_log(s, AV_LOG_ERROR, "Missing DRA core header on stream %d\n", st->index);
+            return AVERROR_INVALIDDATA;
+        }
+        if (h.normal_channels > 63 && s->strict_std_compliance < FF_COMPLIANCE_STRICT) {
+            av_log(s, AV_LOG_ERROR, "DRA normal channel count %d exceeds the broadcast PMT field; "
+                   "use -strict strict to signal the count per GB/T 22726-2008\n", h.normal_channels);
+            return AVERROR(EINVAL);
+        }
+        update_dra_config(s, st, &h);
     } else if (st->codecpar->codec_id == AV_CODEC_ID_PCM_BLURAY && ts->m2ts_mode) {
         mpegts_write_pes(s, st, buf, size, pts, dts,
                          pkt->flags & AV_PKT_FLAG_KEY, stream_id);
         return 0;
     }
 
-    if (ts_st->payload_size && (ts_st->payload_size + size > ts->pes_payload_size ||
+    if (ts_st->payload_size && (size > ts_st->payload_capacity - ts_st->payload_size ||
         (dts != AV_NOPTS_VALUE && ts_st->payload_dts != AV_NOPTS_VALUE &&
          dts - ts_st->payload_dts >= max_audio_delay) ||
-        ts_st->opus_queued_samples + opus_samples >= 5760 /* 120ms */)) {
-        mpegts_write_pes(s, st, ts_st->payload, ts_st->payload_size,
-                         ts_st->payload_pts, ts_st->payload_dts,
-                         ts_st->payload_flags & AV_PKT_FLAG_KEY, stream_id);
-        ts_st->payload_size = 0;
-        ts_st->opus_queued_samples = 0;
-    }
+        ts_st->opus_queued_samples + opus_samples >= 5760 /* 120ms */))
+        flush_audio_payload(s, st, stream_id);
 
-    if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || size > ts->pes_payload_size) {
+    if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || size > ts_st->payload_capacity) {
+        int key = pkt->flags & AV_PKT_FLAG_KEY;
         av_assert0(!ts_st->payload_size);
-        // for video and subtitle, write a single pes packet
-        mpegts_write_pes(s, st, buf, size, pts, dts,
-                         pkt->flags & AV_PKT_FLAG_KEY, stream_id);
+        /* Only the PES that starts the frame carries its timestamp.
+         * Keep dts for the PCR calculation on continuation packets. */
+        while (st->codecpar->codec_id == AV_CODEC_ID_DRA && size > MAX_DRA_PES_PAYLOAD) {
+            mpegts_write_pes(s, st, buf, MAX_DRA_PES_PAYLOAD, pts, dts, key, stream_id);
+            buf  += MAX_DRA_PES_PAYLOAD;
+            size -= MAX_DRA_PES_PAYLOAD;
+            pts = AV_NOPTS_VALUE;
+            key = 0;
+        }
+        mpegts_write_pes(s, st, buf, size, pts, dts, key, stream_id);
         ts_st->opus_queued_samples = 0;
         av_free(data);
         return 0;
@@ -2382,17 +2501,8 @@ static void mpegts_write_flush(AVFormatContext *s)
     int i;
 
     /* flush current packets */
-    for (i = 0; i < s->nb_streams; i++) {
-        AVStream *st = s->streams[i];
-        MpegTSWriteStream *ts_st = st->priv_data;
-        if (ts_st->payload_size > 0) {
-            mpegts_write_pes(s, st, ts_st->payload, ts_st->payload_size,
-                             ts_st->payload_pts, ts_st->payload_dts,
-                             ts_st->payload_flags & AV_PKT_FLAG_KEY, -1);
-            ts_st->payload_size = 0;
-            ts_st->opus_queued_samples = 0;
-        }
-    }
+    for (i = 0; i < s->nb_streams; i++)
+        flush_audio_payload(s, s->streams[i], -1);
 
     if (ts->m2ts_mode) {
         int packets = (avio_tell(s->pb) / (TS_PACKET_SIZE + 4)) % 32;

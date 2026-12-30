@@ -1,0 +1,13 @@
+64cdc6ec71827552d75cad0a75350c68 *tests/data/fate/mov-seek-aac-coarse-video-clock.mp4
+21563 tests/data/fate/mov-seek-aac-coarse-video-clock.mp4
+#extradata 0:       31, 0x640105f1
+#tb 0: 1/10
+#media_type 0: video
+#codec_id 0: mpeg4
+#dimensions 0: 48x32
+#sar 0: 1/1
+0,         -1,          0,        1,     1082, 0x1543d2d2
+packet|stream_index=1|pts=28672|dts=28672
+packet|stream_index=0|pts=8|dts=6
+packet|stream_index=1|pts=29696|dts=29696
+packet|stream_index=1|pts=30720|dts=30720

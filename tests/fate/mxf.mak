@@ -62,6 +62,14 @@ FATE_MXF-$(call DEMMUX, MXF, MXF, MPEGVIDEO_PARSER MPEG2VIDEO_DECODER) += fate-m
 fate-mxf-reel_name: CMD = md5 -y -i $(TARGET_SAMPLES)/mxf/Sony-00001.mxf  -c copy -timecode 00:00:00:00 -metadata "reel_name=test_reel" -fflags +bitexact -f mxf
 fate-mxf-user-comments: CMD = md5 -y -i $(TARGET_SAMPLES)/mxf/Sony-00001.mxf -c copy -metadata "comment_test=value" -fflags +bitexact -f mxf
 
+# Tests the header metadata repeated in the footer when not seekable.
+FATE_MXF-$(call DEMMUX, MXF, MXF, MPEGVIDEO_PARSER MPEG2VIDEO_DECODER MD5_PROTOCOL) += fate-mxf-user-comments-nonseekable
+fate-mxf-user-comments-nonseekable: CMD = md5pipe -i $(TARGET_SAMPLES)/mxf/Sony-00001.mxf -c copy -metadata "comment_test=value" -fflags +bitexact -f mxf
+
+# The CBE footer repeats header metadata without repeating the index.
+FATE_MXF-$(call DEMMUX, MXF, MXF, DVVIDEO_DECODER MD5_PROTOCOL) += fate-mxf-dv-nonseekable
+fate-mxf-dv-nonseekable: CMD = md5pipe -i $(TARGET_SAMPLES)/mxf/Avid-00005.mxf -map 0:v:0 -c copy -fflags +bitexact -f mxf
+
 FATE_MXF_FFMPEG_FFPROBE-$(call REMUX, MXF_D10 MXF, DVVIDEO_DECODER SCALE_FILTER MPEG2VIDEO_ENCODER EXTRACT_EXTRADATA_BSF MPEGVIDEO_PARSER) += fate-mxf-d10-user-comments
 fate-mxf-d10-user-comments: CMD = transcode mxf $(TARGET_SAMPLES)/mxf/Avid-00005.mxf mxf_d10 "-c:v mpeg2video -b:v 30000k -minrate:v 30000k -maxrate:v 30000k -bufsize:v 30000k -rc_init_occupancy 30000k -vf scale=w=1280:h=720 -an -metadata comment_test=value -metadata company_name=FATE-company -metadata product_name=FATE-test -metadata product_version=3.14159 -store_user_comments 1" "-c copy -frames:v 5" "-show_entries format_tags"
 
@@ -99,7 +107,7 @@ $(FATE_MXF_PRORES_FIELDS-yes): tests/data/vsynth1.yuv
 FATE_MXF_FFV1-$(call ENCDEC, FFV1, MXF, FFMPEG FFPROBE LAVFI_INDEV WRAPPED_AVFRAME_DECODER \
     TESTSRC2_FILTER SETFIELD_FILTER) += fate-mxf-ffv1-no-line-map
 fate-mxf-ffv1-no-line-map: CMD = run_with_temp \
-    "$(FFMPEG) -nostdin -v error -f lavfi -i testsrc2=size=640x486:rate=25,setfield=bff -frames:v 1 -c:v ffv1 -level 1 -threads 1 -flags +bitexact -fflags +bitexact -y" \
+    "$(FFMPEG) -nostdin -v error -f lavfi -i testsrc2=size=640x486:rate=25,setfield=tff -frames:v 1 -c:v ffv1 -level 1 -threads 1 -flags +bitexact -fflags +bitexact -y" \
     "ffprobe$(PROGSSUF)$(EXESUF) -bitexact -v error -fflags +noparse+nofillin -show_entries stream=field_order:frame=interlaced_frame,top_field_first -of compact" mxf && mxf_video_line_map "$$tmpfile"
 
 FATE_FFMPEG_FFPROBE += $(FATE_MXF_FFV1-yes)
@@ -187,7 +195,23 @@ fate-mxf-avc-field-order: CMD = mxf_field_order stream=field_order:frame=interla
 
 # 512 lines that are not 720 wide carry no VBI, no display crop, no line map
 FATE_MXF_NON_VBI-$(call ENCMUX, MPEG2VIDEO, MXF, FFMPEG COLOR_FILTER FILE_PROTOCOL) += fate-mxf-non-vbi-512
-fate-mxf-non-vbi-512: CMD = md5 -filter_complex color=s=512x512:r=25 -frames:v 1 -c:v mpeg2video -threads 1 -dct fastint -flags +bitexact -fflags +bitexact -f mxf
+MXF_NON_VBI_ARGS = -filter_complex color=s=512x512:r=25 -frames:v 1 -c:v mpeg2video -threads 1 -dct fastint -flags +bitexact -fflags +bitexact -f mxf
+fate-mxf-non-vbi-512: CMD = md5 $(MXF_NON_VBI_ARGS)
+
+# Unknown picture properties require a Closed and Incomplete footer.
+FATE_MXF_NON_VBI-$(call ENCMUX, MPEG2VIDEO, MXF, FFMPEG COLOR_FILTER MD5_PROTOCOL) += fate-mxf-non-vbi-512-nonseekable
+fate-mxf-non-vbi-512-nonseekable: CMD = md5pipe $(MXF_NON_VBI_ARGS)
+
+FATE_MXF_NON_VBI-$(call ENCMUX, MPEG2VIDEO, MXF, FFMPEG COLOR_FILTER MD5_PROTOCOL FILTER_UNITS_BSF CBS_MPEG2) += fate-mxf-no-gop-header
+fate-mxf-no-gop-header: CMD = md5pipe $(MXF_NON_VBI_ARGS) -bsf:v filter_units=remove_types=184
+
+# Drop the first I-frame so two P pictures precede the first closed GOP.
+FATE_MXF_NON_VBI-$(call ENCMUX, MPEG2VIDEO, MXF, FFMPEG COLOR_FILTER MD5_PROTOCOL NOISE_BSF) += fate-mxf-leading-p
+fate-mxf-leading-p: CMD = md5pipe -filter_complex color=s=64x64:r=25 -frames:v 4 -c:v mpeg2video -threads 1 -dct fastint \
+    -flags +bitexact+cgop -sc_threshold 1000000000 -g 3 -bsf:v "noise=drop=not(n)" -fflags +bitexact -f mxf
+
+FATE_MXF_NON_VBI-$(call ENCMUX, FFV1, MXF, LAVFI_INDEV WRAPPED_AVFRAME_DECODER COLOR_FILTER SETSAR_FILTER MD5_PROTOCOL) += fate-mxf-ffv1-no-aspect-nonseekable
+fate-mxf-ffv1-no-aspect-nonseekable: CMD = md5pipe -f lavfi -i color=s=720x576:r=25 -vf setsar=0 -frames:v 1 -c:v ffv1 -threads 1 -flags +bitexact -fflags +bitexact -f mxf
 
 FATE_FFMPEG += $(FATE_MXF_NON_VBI-yes)
 
@@ -236,14 +260,22 @@ FATE_FFMPEG_FFPROBE += $(FATE_MXF_PRORES_FIELDS-yes) $(FATE_MXF_GENERATED_FFPROB
 FATE_MXF_INDEX-$(call ENCMUX, MPEG2VIDEO, MXF_OPATOM, COLOR_FILTER FILE_PROTOCOL) += fate-mxf-opatom-index-segments
 fate-mxf-opatom-index-segments: CMD = md5 -filter_complex color=s=64x64:r=25 -frames:v 6000 -c:v mpeg2video -g 12 -bf 2 -threads 1 -dct fastint -flags +bitexact -fflags +bitexact -f mxf_opatom
 
+# Elements without captions and without ANC packets, then a CDP with a time code
+# after another ANC packet.
+FATE_MXF_INDEX-$(call REMUX, MXF, TESTSRC2_FILTER FORMAT_FILTER DVVIDEO_ENCODER MCC_DEMUXER) += fate-mxf-eia608-extract
+fate-mxf-eia608-extract: tests/data/mxf-cdp.mcc
+fate-mxf-eia608-extract: CMD = transcode "mcc -eia608_extract 0" tests/data/mxf-cdp.mcc mxf \
+    "-filter_complex testsrc2=s=720x480:r=30000/1001:d=0.1001,format=yuv411p[v] -map [v] -map 0:d -c:v dvvideo -c:d copy" \
+    "-map 0:s -c copy" "" "" "-eia608_extract 1"
+
 FATE_FFMPEG += $(FATE_MXF_INDEX-yes)
 
 # DV CBE with PCM alternating 1602 and 1601 samples at 30000/1001 and
 # 136, 492 and 2 byte ANC packets keeps a constant edit unit byte count.
 FATE_MXF_INDEX_FFPROBE-$(call REMUX, MXF, TESTSRC2_FILTER FORMAT_FILTER ANULLSRC_FILTER DVVIDEO_ENCODER PCM_S24LE_ENCODER \
                                           PCM_RECHUNK_BSF MCC_DEMUXER) += fate-mxf-pcm-anc-cbe
-tests/data/mxf-anc.mcc: TAG = COPY
-tests/data/mxf-anc.mcc: $(SRC_PATH)/tests/mxf-anc.mcc | tests/data
+tests/data/mxf-anc.mcc tests/data/mxf-cdp.mcc: TAG = COPY
+tests/data/mxf-anc.mcc tests/data/mxf-cdp.mcc: tests/data/%: $(SRC_PATH)/tests/% | tests/data
 	$(M)cp $< $@
 
 fate-mxf-pcm-anc-cbe: tests/data/mxf-anc.mcc
