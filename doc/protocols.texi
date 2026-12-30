@@ -1189,6 +1189,11 @@ Client certificate and private key files for mutual TLS.
 @item connect_timeout
 Connection timeout in seconds. @code{0} (the default) uses libcurl's own timeout.
 
+@item rw_timeout
+The generic I/O timeout in microseconds also limits the wait for the initial
+response headers, including redirects. @code{0} (the default) disables this
+limit. The connection timeout still applies.
+
 @item ip_tos
 Set the IPv4 type of service or IPv6 traffic class byte for outgoing packets,
 e.g. @code{0x88} for DSCP AF41. Note that all connections within an
