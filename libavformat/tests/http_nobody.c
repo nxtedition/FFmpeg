@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Jun Zhao
  *
  * Regression tests for HTTP / httpproxy premature-end handling (issue #26071),
- * unknown-length clean EOF and libcurl HEAD.
+ * unknown-length clean EOF, libcurl HEAD and initial header timeouts.
  * Expected output lives in tests/ref/fate/http-head-no-body,
  * tests/ref/fate/httpproxy-tunnel-eof and tests/ref/fate/http-curl-head.
  *
@@ -197,7 +197,11 @@ static void *server_main(void *arg)
         req[n += r] = 0;
     }
 
-    if (!strstr(req, "\r\n\r\n") || send_all(c, s->reply, s->reply_len) < 0)
+    if (!strstr(req, "\r\n\r\n"))
+        s->failed = 1;
+    else if (!s->reply)
+        ff_network_wait_fd_wakeup(c, 0, TIMEOUT_MS, &s->wakeup);
+    else if (send_all(c, s->reply, s->reply_len) < 0)
         s->failed = 1;
     shutdown(c, SHUT_WRITE);
     closesocket(c);
@@ -256,6 +260,8 @@ static void format_status(char *dst, size_t dst_len, int64_t val)
         snprintf(dst, dst_len, "EOF");
     else if (val == AVERROR(EIO))
         snprintf(dst, dst_len, "EIO");
+    else if (val == AVERROR(ETIMEDOUT))
+        snprintf(dst, dst_len, "ETIMEDOUT");
     else if (val == AVERROR(ENOSYS))
         snprintf(dst, dst_len, "ENOSYS");
     else
@@ -283,7 +289,7 @@ static void run_case(const TestCase *tc)
         av_dict_set(&opts, "http_proxy", "", 0);
     if (tc->group == GROUP_LIBCURL)
         av_dict_set(&opts, "prefer_libcurl", "1", 0);
-    av_dict_set_int(&opts, "rw_timeout", TIMEOUT_US, 0);
+    av_dict_set_int(&opts, "rw_timeout", tc->reply ? TIMEOUT_US : 500000, 0);
     if (tc->method)
         av_dict_set(&opts, "method", tc->method, 0);
     if (tc->no_persist)
@@ -349,6 +355,9 @@ static const TestCase cases[] = {
       "HEAD", curl_head_zero_reply, sizeof(curl_head_zero_reply) - 1, PRINT_NONE },
     { "curl_lc_head",   GROUP_LIBCURL, "http://127.0.0.1:%d/x",
       "head", curl_lc_head_reply, sizeof(curl_lc_head_reply) - 1, PRINT_TEXT },
+    /* Withhold headers until the client closes. rw_timeout must beat the interrupt. */
+    { "curl_open_timeout", GROUP_LIBCURL, "http://127.0.0.1:%d/x",
+      NULL, NULL, 0, PRINT_NONE },
 };
 
 int main(int argc, char **argv)

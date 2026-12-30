@@ -1542,34 +1542,43 @@ static int setup_curl(CurlContext *c)
 
 #undef CURL_SETOPT
 
-static void curl_cond_wait(CurlContext *c)
+static void curl_cond_wait(CurlContext *c, int64_t wait_us)
 {
-    int64_t t = av_gettime() + CURL_WAIT_US;
+    int64_t t = av_gettime() + wait_us;
     struct timespec ts = { .tv_sec  = t / 1000000,
                            .tv_nsec = (t % 1000000) * 1000 };
     pthread_cond_timedwait(&c->cond, &c->mutex, &ts);
 }
 
-/* Block until the transfer has been probed, the stream errored, or the open was
- * interrupted. Returns 0, or a negative AVERROR. */
+/* Opening waits here before the avio read loop can enforce rw_timeout. */
 static int wait_for_probe(CurlContext *c)
 {
     URLContext *h = c->h;
+    const int64_t start = av_gettime_relative();
     int ret = 0;
 
     pthread_mutex_lock(&c->mutex);
     while (!c->probed && !c->status) {
+        int64_t wait_us = CURL_WAIT_US;
+
         if (ff_check_interrupt(&h->interrupt_callback)) {
-            c->aborted = 1;
             ret = AVERROR_EXIT;
             break;
         }
-        curl_cond_wait(c);
+        if (h->rw_timeout) {
+            const int64_t left = h->rw_timeout - (av_gettime_relative() - start);
+            if (left <= 0) {
+                ret = AVERROR(ETIMEDOUT);
+                break;
+            }
+            wait_us = FFMIN(wait_us, left);
+        }
+        curl_cond_wait(c, wait_us);
     }
-    if (!ret) {
-        if (!c->probe_ok)
-            ret = c->status ? c->status : AVERROR(EIO);
-    }
+    if (ret < 0)
+        c->aborted = 1;
+    else if (!c->probe_ok)
+        ret = c->status ? c->status : AVERROR(EIO);
     pthread_mutex_unlock(&c->mutex);
 
     return ret;
@@ -1818,7 +1827,7 @@ static int libcurl_read(URLContext *h, unsigned char *buf, int size)
             ret = AVERROR(EAGAIN);
             break;
         }
-        curl_cond_wait(c);
+        curl_cond_wait(c, CURL_WAIT_US);
         /* Return to the avio layer so it can poll the interrupt callback. */
         nonblock = 1;
     }
