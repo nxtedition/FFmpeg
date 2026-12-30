@@ -18,6 +18,7 @@
 
 /**
  * Print each get_format() call and each change of the output frame size.
+ * An optional third argument names the decoder to use instead of the default.
  */
 
 #include <stdio.h>
@@ -37,7 +38,7 @@ static enum AVPixelFormat get_format(AVCodecContext *ctx,
     return ret;
 }
 
-static int decode(const char *filename, int max_frames)
+static int decode(const char *filename, int max_frames, const char *decoder)
 {
     AVFormatContext *fmt_ctx = NULL;
     AVCodecContext *ctx = NULL;
@@ -56,6 +57,10 @@ static int decode(const char *filename, int max_frames)
                                        &codec, 0);
     if (ret < 0)
         goto end;
+    if (decoder && !(codec = avcodec_find_decoder_by_name(decoder))) {
+        ret = AVERROR_DECODER_NOT_FOUND;
+        goto end;
+    }
 
     ctx = avcodec_alloc_context3(codec);
     pkt = av_packet_alloc();
@@ -115,8 +120,8 @@ end:
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        av_log(NULL, AV_LOG_ERROR, "Usage: %s <file> <max frames>\n", argv[0]);
+        av_log(NULL, AV_LOG_ERROR, "Usage: %s <file> <max frames> [decoder]\n", argv[0]);
         return 1;
     }
-    return decode(argv[1], atoi(argv[2])) < 0;
+    return decode(argv[1], atoi(argv[2]), argc > 3 ? argv[3] : NULL) < 0;
 }

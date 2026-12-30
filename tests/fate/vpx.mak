@@ -159,8 +159,9 @@ fate-vp9-05-resize: REF = $(SRC_PATH)/tests/ref/fate/vp9-05-resize
 FATE_VP9-$(call FRAMEMD5, MATROSKA, VP9, TRIM_BSF) += fate-vp9-trim-preroll
 fate-vp9-trim-preroll: CMD = framemd5 -bsf:v trim=start=133:preroll=1 -i $(TARGET_SAMPLES)/vp9-test-vectors/vp90-2-10-show-existing-frame.webm
 
+# libvpx-vp9 is preferred over the native decoder and ignores skip_frame.
 FATE_VP9-$(call FRAMEMD5, MATROSKA, VP9) += fate-vp9-skip-nokey
-fate-vp9-skip-nokey: CMD = framemd5 -skip_frame nokey -i $(TARGET_SAMPLES)/vp9-test-vectors/vp90-2-10-show-existing-frame.webm
+fate-vp9-skip-nokey: CMD = framemd5 -skip_frame nokey -c:v vp9 -i $(TARGET_SAMPLES)/vp9-test-vectors/vp90-2-10-show-existing-frame.webm
 
 # libvpx-vp9 is preferred over the native decoder and does not export
 # encoding parameters.
